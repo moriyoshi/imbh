@@ -13,8 +13,63 @@ release aborts if it is missing or duplicated.
 
 ## [Unreleased]
 
+### Added
+
+- **`Db::compression()` and `imbh::read_compression` / `imbh_storage::read_compression`.** The first
+  reports the codec a handle resolved; the second reads the codec a database directory recorded.
+- **The TUI can cancel an in-flight query.** `Ctrl-C` cancels in every mode and never quits; `Esc`
+  cancels when a query holds the keyboard, and keeps its other meanings otherwise. A cancelled
+  query's late result is dropped by generation, and the footer reads `q quit · esc cancel` while the
+  keyboard is locked.
+- **The TUI's waterfall pane has its own spinner**, without the banner or the input lock.
+- **An opt-in test runs the Docker plugin against a real daemon** (`build.sh` → `plugin create` →
+  `enable` → a container logging through it → `docker logs`). It is `#[ignore]`d and also requires
+  `IMBH_DOCKER_DAEMON_E2E=1`, so the default test path stays daemon-free:
+  `IMBH_DOCKER_DAEMON_E2E=1 cargo test -p imbh-server --test docker_plugin_daemon -- --ignored --nocapture`.
+  `docker-plugin/build.sh` now honours `CARGO_TARGET_DIR` and an optional `PLUGIN_STAMP`.
+- **`Db::verify_segments()`** footer-checks every sealed segment and lists the unreadable ones
+  (`UnreadableSegment { table, path, reason }`); **`Db::quarantine_segment(path)`** takes one out of
+  service — out of the manifest, file moved to `<db>/quarantine/` (`QUARANTINE_DIR`) and kept — so
+  the rest of the table can be queried again. Both mirrored on `BlockingDb`.
+- **On-disk format version gate.** A manifest checkpoint may carry a `V` record; a build refuses a
+  database whose format is newer than `FORMAT_VERSION` with `OpenKind::UnsupportedFormat`, and older
+  releases refuse it because they reject unknown records. The current format (1) is deliberately
+  left unstamped, so databases stay openable by 0.9.x.
+- `imbh_query::exec_error` classifies a DataFusion error the same way the collect path does (for a
+  streamed result's per-batch errors).
+
+### Changed
+
+- **The compression codec is durable database state**, like the promote set and retention: recorded
+  in `db.info`, inherited when `DbBuilder::compression` is omitted, overridden (and re-recorded) when
+  it is given, and always taken from disk on a read-only open. The housekeeper and in-process
+  compaction write with it, so rewritten segments no longer fall back to the default codec. A
+  database without the line (anything written by 0.9.0) opens with `Compression::default()`, as
+  before.
+- **A capped housekeeping pass takes the oldest partitions first.** `prepare_pending`'s `max_jobs`
+  and `Db::compact_bounded` share one deterministic order — UTC day, then earliest segment time, then
+  table order — instead of exhausting every logs partition before any spans one.
+- **Equality filters on a promoted attribute compare in dictionary space**, without the
+  `CAST(… AS VARCHAR)` the value expression carries (measured ~0.1–0.5 ms per 100k rows). Results
+  are unchanged, including for segments sealed before the key was promoted. LogQL/PromQL `=` matchers
+  on un-promoted keys now take the same bare `json_get_str(…) = $v` form as `attr_eq`, so the attrs
+  index can prune them.
+- **Queries read only the columns they need from Parquet.** The scan's projection is now pushed into
+  each segment's reader (matched by column name, so schema-evolved segments are unaffected), so a
+  narrow traces query no longer decodes the attributes/resource/events/links JSON. Measured: logs
+  `count(*)` ~4.9x faster and spans `hex(trace_id) = …` ~3.1x faster at 60 segments. As a
+  consequence `ScanStats::bytes_scanned` now counts only the projected columns, and reads ~0 for a
+  `count(*)`.
+- **The TUI fetches a trace's waterfall once the cursor settles** (a 120 ms debounce, which `Enter`
+  skips) and keeps the last 16 in an LRU, so holding down-arrow on the Traces list no longer issues
+  one `traces().get()` per row.
+
 ### Fixed
 
+- **A Docker remap script's `.resource` now reflects the container's current resource.** It was
+  frozen at `StartLogging`, so after a network refresh the script saw no `container.network.*`
+  attributes — and a script that set `.resource` built its override from that stale copy, silently
+  dropping those attributes from every record stored afterwards.
 - **A damaged manifest no longer opens as an empty database and deletes every segment.** A
   `MANIFEST-<n>` truncated to zero bytes or overwritten used to replay as zero frames, so `open()`
   succeeded with every table empty and the orphan sweep then deleted all the segment files the
@@ -46,19 +101,6 @@ release aborts if it is missing or duplicated.
   `Invalid Parquet file. Corrupt footer`; it is now `StorageKind::UnreadableSegment { path }`
   (`Error::unreadable_segment_path()`), a server-side (non-user) error.
 
-### Added
-
-- **`Db::verify_segments()`** footer-checks every sealed segment and lists the unreadable ones
-  (`UnreadableSegment { table, path, reason }`); **`Db::quarantine_segment(path)`** takes one out of
-  service — out of the manifest, file moved to `<db>/quarantine/` (`QUARANTINE_DIR`) and kept — so
-  the rest of the table can be queried again. Both mirrored on `BlockingDb`.
-- **On-disk format version gate.** A manifest checkpoint may carry a `V` record; a build refuses a
-  database whose format is newer than `FORMAT_VERSION` with `OpenKind::UnsupportedFormat`, and older
-  releases refuse it because they reject unknown records. The current format (1) is deliberately
-  left unstamped, so databases stay openable by 0.9.x.
-- `imbh_query::exec_error` classifies a DataFusion error the same way the collect path does (for a
-  streamed result's per-batch errors).
-
 ### Documentation
 
 - `WalMode`, `Maintenance::Manual` and `DbBuilder::wal`: with the default `Manual` maintenance,
@@ -67,6 +109,7 @@ release aborts if it is missing or duplicated.
   retention runs, and drops whole segments — the newest too, if one alone is over the cap.
 - `Query::collect`: the result is held in memory unbounded; use `LIMIT` or `stream()`.
 - README FAQ: the workspace's `panic = "abort"` release profile does not apply to dependents.
+
 
 ## [0.9.0] - 2026-09-14
 
