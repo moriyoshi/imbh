@@ -355,6 +355,16 @@ Metrics tables are **not** Tantivy-indexed (attr cardinality is low; dictionary/
   scheduler, whose default size trigger is that byte threshold (`seal_threshold_bytes`); a
   `FlushPolicy` can replace it with an explicit byte/row/WAL-size/idle trigger or a periodic one
   (§5/§10.2).
+
+  *Current state (supersedes the `Vec<Row>` description above):* each ingest encodes its rows to
+  one `RecordBatch` at arrival and the buffer is a per-table `Vec<RecordBatch>`, so seal is a
+  freeze-and-swap. A freshly built batch has its builders' spare capacity shrunk away, and **small
+  batches are coalesced** as they arrive — the last two are concatenated while the earlier is no
+  bigger than the later (a binary counter, capped at 8192 rows / 1 MiB per merge), so each row is
+  copied O(log n) times and a host appending one line per request no longer pays ~2 KB of per-batch
+  Arrow structure (plus, before the shrink, ~60 KB of builder slack) per line. `buffer_bytes` — the
+  gauge and the seal threshold's input — is the buffered batches' Arrow memory size, not a per-row
+  estimate.
 - **Seal path**: sort by time → write Parquet to a temp path (zstd level 3 default; page index
   on; **no bloom filters**) → build the Tantivy index in a temp dir → fsync → update the manifest
   → rename temp → final. A crash mid-seal leaves an orphan temp dir invisible to the manifest,
@@ -378,6 +388,31 @@ Metrics tables are **not** Tantivy-indexed (attr cardinality is low; dictionary/
   checkpoint holds everything). Durability ordering is unchanged: an edit is fsync'd before the WAL it
   supersedes is reclaimed or the segment files it drops are deleted. A legacy M0 whole-file `MANIFEST`
   is migrated to the delta-log format on the first writer open.
+
+  **Damage is an error, never an empty manifest.** Replay is strict: a log with no intact first
+  frame, a first frame that is not a checkpoint, or a damaged frame *followed by more data* fails the
+  open (`OpenKind::CorruptManifest`, naming the log) before the orphan sweep runs, so no file is
+  touched. Only a **torn tail** is tolerated — a last frame that runs past EOF, ends exactly at it, or
+  is followed only by zero fill — and the writer never appends after one (it rolls to a fresh
+  checkpoint instead; likewise after a failed append), so a later edit cannot hide behind a torn frame
+  where replay would drop it. Numbered logs are written temp → fsync → rename, so one is only ever
+  visible whole; a missing `CURRENT` beside numbered logs adopts the newest intact one (and the
+  writer restores the pointer) instead of reading as an empty database. Before this, a truncated or
+  overwritten log replayed as zero frames → an empty manifest → the orphan sweep deleted every
+  segment.
+
+  **On-disk format version.** A checkpoint may carry a `V\t<n>` record for the whole directory's
+  format (manifest, WAL, layout); absent means format 1. `FORMAT_VERSION` (re-exported by the facade)
+  is what a build writes and the newest it opens; a newer one fails with
+  `OpenKind::UnsupportedFormat { found, supported }`, and releases that predate the record refuse it
+  too, because they reject unknown manifest records. Format 1 is left unstamped on purpose, so a
+  format-1 database stays openable by 0.9.x.
+- **Segment quarantine**: a damaged segment fails every query that must read it, with a typed
+  `StorageKind::UnreadableSegment { path }` error (`Error::unreadable_segment_path`, lifted out of
+  DataFusion's wrapping by `imbh_query::exec_error`). `Db::verify_segments` footer-checks every segment
+  (no data pages); `Db::quarantine_segment(path)` links the file into `<db>/quarantine/<relative
+  path>`, persists the manifest without it, then removes the original — never both gone at any crash
+  point. The orphan sweep never descends into `quarantine/`.
 - **Partitioning**: `<table>/<UTC day>/` directories. Retention drops whole days plus manifest
   entries out of budget (oldest first). Out-of-order/late data lands in current segments; manifest
   time ranges may overlap and pruning uses ranges, not directory names.
@@ -528,9 +563,8 @@ watermark and reclaims them.
   surfacing a clear error if exceeded.
 - **Windows advisory-lock semantics** differ from POSIX; validate `fs4`'s behavior on supported
   platforms.
-- **Manifest format** is line-based text with no checksum. Atomic rename makes torn reads impossible,
-  but a truncated *rename source* on an odd filesystem is not caught; a trailing checksum line would
-  harden the reader. Low priority.
+- **Manifest format**: superseded — the delta log frames every record with an xxh3 checksum, and
+  replay refuses a log it cannot fully account for (see §7).
 
 Validated end-to-end by a real two-*process* integration test (`crates/imbh/tests/cross_process.rs`):
 the parent re-execs the test binary as the writer and acts as the read-only reader over one temp dir,
@@ -947,7 +981,8 @@ server maps errors to HTTP status via error-classification helpers.
 
 `ingest_otlp_{logs,traces,metrics}` decode protobuf OTLP/HTTP bodies (uncompressed), append to
 the buffer + WAL, and await *acceptance*; under `WalMode::Always` the awaiting path also fsyncs
-(`receipt.durable == true`). `try_ingest_*` never blocks and never fsyncs. For an inline receipt,
+(`receipt.durable == true`); so does `BlockingDb::ingest_otlp_*`. `try_ingest_*` never blocks and
+never fsyncs, whatever the WAL mode. For an inline receipt,
 confirm durability with `durable_through().await >= receipt.lsn` (both `Option<Lsn>`) or force it with
 `flush()`; a queued receipt has `lsn == None` (`is_queued()`), so use `flush()` / `close()`.
 
@@ -1210,7 +1245,10 @@ below the noise floor; 20 badly-chosen ones cost **+48.7%**.
 Async is the native surface (a query is driven by whoever awaits it — no hidden execution pool,
 which is how the no-background-threads guarantee holds for query execution). The **blocking
 facade** (`db.blocking() -> BlockingDb`) owns a private current-thread runtime and exposes
-`ingest_otlp_*`, `sql`, `flush`, `maintain`, `compact`, `snapshot`, `stats`, `export`, `close`.
+`ingest_otlp_*`, `sql`, `flush`, `maintain`, `compact`, `snapshot`, `stats`, `export`,
+`verify_segments`, `quarantine_segment`, `close`. Blocking `ingest_otlp_*` keeps the awaiting API's
+fsync policy: under `WalMode::Always` it fsyncs before returning and the receipt is `durable` (under
+`Ingest::Async` it stays fail-fast on a full queue rather than parking the thread).
 
 `Query::collect` materializes the whole result; `Query::stream` (and `stream_with_stats`, which also
 returns a `StreamStatsHandle` for the read-side counters) returns a **bounded-memory**
@@ -1223,10 +1261,9 @@ pinned at plan time (no read-during-delete retry — the caller must not unlink 
 the stream is drained/dropped).
 
 > *Deviations:* `BlockingDb` does **not** expose the typed query namespaces
-> (`logs()`/`traces()`/`metrics()`) — sync hosts use `blocking().sql(…)` for queries. Blocking
-> `ingest_otlp_*` calls the non-fsync `try_` path, so a blocking ingest receipt is **never
-> `durable`** even under `WalMode::Always` (use `flush()` to force durability). There are no
-> streaming/`tail` iterators.
+> (`logs()`/`traces()`/`metrics()`) — sync hosts use `blocking().sql(…)` for queries. There are no
+> streaming/`tail` iterators. (Blocking `ingest_otlp_*` used to call the non-fsync `try_` path, so its
+> receipt was never `durable` even under `WalMode::Always`; that silent gap was closed after 0.9.0.)
 
 ### 10.13 Feature gating
 

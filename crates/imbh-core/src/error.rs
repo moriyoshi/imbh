@@ -95,6 +95,9 @@ pub enum OpenKind {
     UnsupportedWalSignal { lsn: u64, signal: u8 },
     /// The single-writer lock is held by another process (reserved; no site yet).
     LockHeld { path: PathBuf },
+    /// The database was written in an on-disk format newer than this build understands. Opening it
+    /// anyway could misread (and then reclaim) files it does not know, so the open refuses instead.
+    UnsupportedFormat { found: u32, supported: u32 },
     /// Any other open-path failure (WAL/manifest I/O), with the cause in `source()`.
     Message(String),
 }
@@ -178,6 +181,10 @@ pub enum StorageKind {
     BuildBatch { table: String },
     /// An expected column was absent from a batch.
     MissingColumn { column: String },
+    /// A sealed segment could not be opened or read (missing, truncated, corrupt) — the cause in
+    /// `source()`, the file in `path`. Every query that has to read that segment fails the same way
+    /// until it is taken out of service (`Db::quarantine_segment`).
+    UnreadableSegment { path: PathBuf },
     /// Any other storage failure.
     Message(String),
 }
@@ -239,6 +246,10 @@ impl fmt::Display for OpenKind {
                 write!(f, "WAL record {lsn} has unsupported signal tag {signal}")
             }
             OpenKind::LockHeld { path } => write!(f, "database lock held: {}", path.display()),
+            OpenKind::UnsupportedFormat { found, supported } => write!(
+                f,
+                "database on-disk format {found} is newer than this build supports (up to {supported})"
+            ),
             OpenKind::Message(m) => f.write_str(m),
         }
     }
@@ -331,6 +342,9 @@ impl fmt::Display for StorageKind {
             StorageKind::InvalidZstdLevel { level } => write!(f, "invalid zstd level {level}"),
             StorageKind::BuildBatch { table } => write!(f, "build {table} batch"),
             StorageKind::MissingColumn { column } => write!(f, "missing `{column}` column"),
+            StorageKind::UnreadableSegment { path } => {
+                write!(f, "unreadable segment {}", path.display())
+            }
             StorageKind::Message(m) => f.write_str(m),
         }
     }
@@ -395,6 +409,18 @@ impl Error {
         )
     }
 
+    /// The segment file behind an [`StorageKind::UnreadableSegment`] error, so a host can take it out
+    /// of service (`Db::quarantine_segment`) and retry. `None` for every other error.
+    pub fn unreadable_segment_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Error::Storage(e) => match &e.kind {
+                StorageKind::UnreadableSegment { path } => Some(path),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The 4xx vs 5xx split a server needs (ARCHITECTURE.md §10.3): user errors are bad ingest
     /// payloads, bad queries, and bad config; open/storage/closed are server-side (5xx).
     pub fn is_user_error(&self) -> bool {
@@ -434,6 +460,13 @@ impl Error {
     pub fn unsupported_wal_signal(lsn: u64, signal: u8) -> Self {
         Error::Open(OpenError {
             kind: OpenKind::UnsupportedWalSignal { lsn, signal },
+            source: None,
+        })
+    }
+    /// The database's on-disk format (`found`) is newer than this build reads (`supported`).
+    pub fn unsupported_format(found: u32, supported: u32) -> Self {
+        Error::Open(OpenError {
+            kind: OpenKind::UnsupportedFormat { found, supported },
             source: None,
         })
     }
@@ -564,6 +597,13 @@ impl Error {
     }
 
     // Storage ---------------------------------------------------------------------------------------
+    /// A sealed segment at `path` could not be opened or read; `source` says why.
+    pub fn unreadable_segment(path: impl Into<PathBuf>, source: impl Into<Src>) -> Self {
+        Error::Storage(StorageError {
+            kind: StorageKind::UnreadableSegment { path: path.into() },
+            source: Some(source.into()),
+        })
+    }
     /// Segment / directory I/O, carrying the io cause and the path when known.
     pub fn storage_io(path: Option<PathBuf>, source: impl Into<Src>) -> Self {
         Error::Storage(StorageError {

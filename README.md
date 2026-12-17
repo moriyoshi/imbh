@@ -572,6 +572,13 @@ component; skip it entirely if your host doesn't need a network endpoint.
 Yes. `Db` exposes a `blocking()` facade that mirrors the async surface for hosts that aren't built
 around an async runtime. The async API is the primary one; `blocking()` wraps it.
 
+### Does the workspace's `panic = "abort"` apply to my build?
+
+No. `[profile.release]` in this repository's `Cargo.toml` (`panic = "abort"`, fat LTO, `opt-level =
+"s"`) is the shipping profile for the binaries built *here* (`imbhd`, `imbh-tui`, …). Cargo applies
+profiles only from the workspace being built, so a host that depends on `imbh` compiles it with the
+host's own profile — the default `panic = "unwind"` keeps `catch_unwind` at your FFI boundary working.
+
 ### In-memory or on-disk?
 
 Both. `Db::in_memory()` gives an ephemeral, process-local store (great for tests and dev loops);

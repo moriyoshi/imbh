@@ -13,6 +13,7 @@ pub mod pending;
 mod schema;
 mod wal;
 
+pub use manifest::FORMAT_VERSION;
 use manifest::{Manifest, ManifestView, ManifestWriter};
 
 use std::collections::BTreeMap;
@@ -94,6 +95,11 @@ const LOCK_FILE: &str = "writer.lock";
 /// `wal_mode\t<off|interval|always>`. Absent / unparseable ⇒ "unknown", which never rejects (a
 /// pre-marker DB reads as before).
 const INFO_FILE: &str = "db.info";
+
+/// Where [`Storage::quarantine_segment`] moves a segment it takes out of service, mirroring the
+/// segment's relative path. Outside the manifest's view by construction, so the orphan sweep must
+/// never descend into it.
+pub const QUARANTINE_DIR: &str = "quarantine";
 
 /// How many times `read_disk_snapshot` re-reads the manifest when a concurrent seal moves the
 /// watermark mid-read before giving up. A seal is infrequent relative to a snapshot read, so the
@@ -1053,7 +1059,7 @@ impl Storage {
             // O(1) freeze-and-swap: the per-table `Vec<RecordBatch>` buffers are moved out wholesale;
             // the batches were already encoded at ingest, so no per-row work happens under the lock.
             // Capture the aggregate byte total so the error path can restore it exactly (every byte in
-            // `buffer_bytes` is accounted to a taken batch, so this equals their summed row estimate).
+            // `buffer_bytes` is accounted to a taken batch, so this equals their summed memory size).
             let taken_bytes = inner.buffer_bytes;
             inner.buffer_bytes = 0;
             let watermark = inner.buffer_max_lsn;
@@ -1540,6 +1546,152 @@ impl Storage {
             segments_dropped,
             bytes_freed,
         })
+    }
+
+    /// Every sealed segment the manifest names, with its table: the live lists on a writer, a fresh
+    /// manifest read on a read-only handle (whose in-RAM lists stay empty).
+    fn manifest_segments(&self) -> Result<Vec<(Table, SegmentRef)>> {
+        let tagged = |logs: Vec<SegmentRef>,
+                      spans: Vec<SegmentRef>,
+                      metrics: BTreeMap<Table, Vec<SegmentRef>>| {
+            logs.into_iter()
+                .map(|s| (Table::Logs, s))
+                .chain(spans.into_iter().map(|s| (Table::Spans, s)))
+                .chain(
+                    metrics
+                        .into_iter()
+                        .flat_map(|(t, v)| v.into_iter().map(move |s| (t, s))),
+                )
+                .collect()
+        };
+        match (&self.dir, self.read_only) {
+            (None, _) => Ok(Vec::new()),
+            (Some(dir), true) => {
+                let m = manifest::read(dir)?;
+                Ok(tagged(m.logs, m.spans, m.metrics))
+            }
+            (Some(_), false) => {
+                let inner = self.inner.lock().unwrap();
+                Ok(tagged(
+                    inner.segments.clone(),
+                    inner.spans_segments.clone(),
+                    inner.metric_segments.clone(),
+                ))
+            }
+        }
+    }
+
+    /// Check that every sealed segment can be opened: the file exists and its Parquet footer and
+    /// schema parse. Returns the segments that fail, oldest-listed first; empty when all are fine.
+    ///
+    /// This is the cheap check — one footer read per segment, no data pages — so it catches a missing,
+    /// truncated, or overwritten file (the usual damage) but not a corrupt data page in an otherwise
+    /// intact file. That shows up as a query error instead, which names the file
+    /// ([`Error::unreadable_segment`]). Either way the remedy is [`Self::quarantine_segment`].
+    pub fn verify_segments(&self) -> Result<Vec<UnreadableSegment>> {
+        let Some(dir) = self.dir.clone() else {
+            return Ok(Vec::new());
+        };
+        let mut bad = Vec::new();
+        for (table, seg) in self.manifest_segments()? {
+            let path = dir.join(&seg.relative_path);
+            let check = std::fs::File::open(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|f| {
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(f)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                });
+            if let Err(reason) = check {
+                bad.push(UnreadableSegment {
+                    table,
+                    path,
+                    reason,
+                });
+            }
+        }
+        Ok(bad)
+    }
+
+    /// Take one sealed segment out of service: drop it from the manifest (durably) and move its file
+    /// to `<db>/quarantine/<its relative path>`, so queries over the rest of the table work again and
+    /// the damaged file is kept for inspection rather than deleted. Its `.tidx` sidecar is discarded
+    /// (it is derived from the segment and useless without it). `path` is the segment's absolute
+    /// path or its path relative to the database directory, as [`Self::verify_segments`] or an
+    /// [`Error::unreadable_segment`] report it.
+    ///
+    /// The segment's rows are gone from every query afterwards — this trades them for the rest of the
+    /// table. Returns where the file went, or `None` when no live segment has that path (already
+    /// quarantined, dropped by retention, or never existed).
+    ///
+    /// Crash-safe in the order it runs: the file is first **linked** into the quarantine (the
+    /// original stays), then the manifest edit is made durable, and only then is the original
+    /// removed. A crash before the edit leaves the segment live and a spare copy in the quarantine; a
+    /// crash after it leaves an orphan the next open sweeps. Never both gone.
+    pub fn quarantine_segment(&self, path: &Path) -> Result<Option<PathBuf>> {
+        if self.read_only {
+            return Err(Error::read_only());
+        }
+        let Some(dir) = self.dir.clone() else {
+            return Ok(None);
+        };
+        let rel = path.strip_prefix(&dir).unwrap_or(path);
+        let mut inner = self.inner.lock().unwrap();
+        let matches = |s: &SegmentRef| Path::new(&s.relative_path) == rel;
+        let found = if let Some(i) = inner.segments.iter().position(matches) {
+            Some((Table::Logs, i))
+        } else if let Some(i) = inner.spans_segments.iter().position(matches) {
+            Some((Table::Spans, i))
+        } else {
+            inner
+                .metric_segments
+                .iter()
+                .find_map(|(t, v)| v.iter().position(matches).map(|i| (*t, i)))
+        };
+        let Some((table, idx)) = found else {
+            return Ok(None);
+        };
+        fn list(inner: &mut Inner, table: Table) -> &mut Vec<SegmentRef> {
+            match table {
+                Table::Logs => &mut inner.segments,
+                Table::Spans => &mut inner.spans_segments,
+                t => inner.metric_segments.entry(t).or_default(),
+            }
+        }
+        let seg = list(&mut inner, table)[idx].clone();
+        let src = dir.join(&seg.relative_path);
+        let dest = dir.join(QUARANTINE_DIR).join(&seg.relative_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Error::storage_io(Some(parent.to_path_buf()), e))?;
+        }
+        remove_file_if_exists(&dest)?;
+        // A missing source is itself the damage being quarantined: there is nothing to keep, but the
+        // manifest entry must still go.
+        if src.exists() {
+            link_or_copy(&src, &dest)?;
+        }
+
+        list(&mut inner, table).remove(idx);
+        if table != Table::Logs && table != Table::Spans {
+            // Match the manifest's pruned map: an emptied metric table carries no key.
+            if inner.metric_segments.get(&table).is_some_and(Vec::is_empty) {
+                inner.metric_segments.remove(&table);
+            }
+        }
+        let watermark = inner.watermark;
+        if let Err(e) = self.persist_manifest(
+            &inner.segments,
+            &inner.spans_segments,
+            &inner.metric_segments,
+            watermark,
+        ) {
+            list(&mut inner, table).insert(idx, seg);
+            return Err(e);
+        }
+        drop(inner);
+        reclaim_segments(&dir, std::iter::once(&seg));
+        Ok(Some(dest))
     }
 
     /// Per-table statistics (segments, rows, buffered rows, time span) — ARCHITECTURE.md §10.11.
@@ -2173,18 +2325,87 @@ fn read_parquet_file(path: &Path) -> Result<Vec<RecordBatch>> {
 
 // ── mutable buffer (Vec<RecordBatch>) helpers ────────────────────────────────────────────
 
-/// Encode `rows` to a `logs` [`RecordBatch`] and append it to the buffer, charging the row byte
-/// estimate to `buffer_bytes` first (the seal-threshold accounting depends on this estimate, not the
-/// Arrow memory size). Empty input is a no-op — no empty batch is pushed, so every buffered batch
-/// has ≥1 row and seal's `concat_and_sort` never sees an empty input.
+/// Make a freshly encoded batch fit for the buffer and say what it costs: give back the builders'
+/// spare capacity, then report the batch's Arrow memory size.
+///
+/// Arrow's builders reserve room for about a thousand values per column up front, and `finish` keeps
+/// that allocation. For one ingest request of a few rows that is tens of KiB per buffered batch of
+/// slack the old row-size estimate never saw — the gauge read ~140 bytes for an append that held
+/// ~60 KB (handoff finding 4), so a host steering by `buffer_bytes` saw nothing until memory ran
+/// out. Shrinking is a `realloc` per buffer (no copy when it can shrink in place) and the returned
+/// size is what [`Inner::buffer_bytes`] now charges, so the gauge and the seal threshold track the
+/// heap the buffer really holds.
+fn fit_batch(batch: RecordBatch) -> Result<(RecordBatch, usize)> {
+    let (schema, mut columns, rows) = batch.into_parts();
+    for col in &mut columns {
+        // A no-op on a shared buffer; these were just built, so every one is exclusively owned.
+        col.shrink_to_fit();
+    }
+    let batch = RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(rows)),
+    )
+    .map_err(|e| Error::build_batch("buffer", e))?;
+    let bytes = batch.get_array_memory_size();
+    Ok((batch, bytes))
+}
+
+/// Buffered batches stop being merged with their neighbour once the merge would exceed this many
+/// rows or [`COALESCE_MAX_BYTES`]: past that the per-batch overhead is noise, and merging further
+/// would only copy more under the lock.
+const COALESCE_MAX_ROWS: usize = 8192;
+/// See [`COALESCE_MAX_ROWS`].
+const COALESCE_MAX_BYTES: usize = 1 << 20;
+
+/// Append an encoded batch (of Arrow size `size`, from [`fit_batch`]) to a table buffer, merging
+/// small batches as they accumulate, and keep `buffer_bytes` equal to what the buffer holds.
+///
+/// Every ingest request becomes its own batch, and an Arrow batch has a fixed cost — a schema, an
+/// array and a few buffers per column — of about 2 KB for the `logs` table, more than a one-line log
+/// record itself. A host that appends a line at a time would hold that overhead per line until the
+/// next seal (handoff finding 4). So the tail is merged like a binary counter: while the batch before
+/// the last is no bigger than the last, the two are concatenated (into exactly sized buffers). Each
+/// row is then copied O(log n) times at most, and the buffer holds O(log n) batches per
+/// [`COALESCE_MAX_ROWS`] instead of one per request. Order is preserved, so LSN order is too; batches
+/// whose schemas differ are never merged.
+fn append_batch(
+    buf: &mut Vec<RecordBatch>,
+    buffer_bytes: &mut usize,
+    batch: RecordBatch,
+    size: usize,
+) -> Result<()> {
+    *buffer_bytes += size;
+    buf.push(batch);
+    while let [.., prev, last] = buf.as_slice() {
+        let (prev_size, last_size) = (prev.get_array_memory_size(), last.get_array_memory_size());
+        if prev.num_rows() > last.num_rows()
+            || prev.num_rows() + last.num_rows() > COALESCE_MAX_ROWS
+            || prev_size + last_size > COALESCE_MAX_BYTES
+            || prev.schema() != last.schema()
+        {
+            break;
+        }
+        let merged = arrow::compute::concat_batches(&last.schema(), [prev, last])
+            .map_err(|e| Error::storage_ctx("coalesce buffer", e))?;
+        let merged_size = merged.get_array_memory_size();
+        buf.truncate(buf.len() - 2);
+        buf.push(merged);
+        *buffer_bytes = (*buffer_bytes + merged_size).saturating_sub(prev_size + last_size);
+    }
+    Ok(())
+}
+
+/// Encode `rows` to a `logs` [`RecordBatch`] and append it to the buffer, charging its Arrow memory
+/// size to `buffer_bytes` (see [`fit_batch`], [`append_batch`]). Empty input is a no-op — no empty
+/// batch is pushed, so every buffered batch has ≥1 row and seal's `concat_and_sort` never sees an
+/// empty input.
 fn push_log_batch(inner: &mut Inner, rows: Vec<LogRow>, promote: &[String]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
-    inner.buffer_bytes += rows.iter().map(|r| r.approx_bytes()).sum::<usize>();
-    let batch = rows_to_batch(&rows, promote)?;
-    inner.buffer.push(batch);
-    Ok(())
+    let (batch, bytes) = fit_batch(rows_to_batch(&rows, promote)?)?;
+    append_batch(&mut inner.buffer, &mut inner.buffer_bytes, batch, bytes)
 }
 
 /// Encode `rows` to a `spans` [`RecordBatch`] and append it. Empty input is a no-op.
@@ -2192,10 +2413,13 @@ fn push_span_batch(inner: &mut Inner, rows: Vec<SpanRow>, promote: &[String]) ->
     if rows.is_empty() {
         return Ok(());
     }
-    inner.buffer_bytes += rows.iter().map(|r| r.approx_bytes()).sum::<usize>();
-    let batch = spans_rows_to_batch(&rows, promote)?;
-    inner.spans_buffer.push(batch);
-    Ok(())
+    let (batch, bytes) = fit_batch(spans_rows_to_batch(&rows, promote)?)?;
+    append_batch(
+        &mut inner.spans_buffer,
+        &mut inner.buffer_bytes,
+        batch,
+        bytes,
+    )
 }
 
 /// Route scalar metric rows to their table buffers: partition by `r.table` (preserving each table's
@@ -2208,13 +2432,13 @@ fn push_scalar_metric_batches(
 ) -> Result<()> {
     let mut by_table: BTreeMap<Table, Vec<ScalarMetricRow>> = BTreeMap::new();
     for r in rows {
-        inner.buffer_bytes += r.approx_bytes();
         by_table.entry(r.table).or_default().push(r);
     }
     for (table, group) in by_table {
         // A map key exists only after a push, so `group` is non-empty.
-        let batch = scalar_metrics_rows_to_batch(&group, promote)?;
-        inner.metric_buffers.entry(table).or_default().push(batch);
+        let (batch, bytes) = fit_batch(scalar_metrics_rows_to_batch(&group, promote)?)?;
+        let buf = inner.metric_buffers.entry(table).or_default();
+        append_batch(buf, &mut inner.buffer_bytes, batch, bytes)?;
     }
     Ok(())
 }
@@ -2228,10 +2452,13 @@ fn push_histogram_batch(
     if rows.is_empty() {
         return Ok(());
     }
-    inner.buffer_bytes += rows.iter().map(|r| r.approx_bytes()).sum::<usize>();
-    let batch = histogram_rows_to_batch(&rows, promote)?;
-    inner.histogram_buffer.push(batch);
-    Ok(())
+    let (batch, bytes) = fit_batch(histogram_rows_to_batch(&rows, promote)?)?;
+    append_batch(
+        &mut inner.histogram_buffer,
+        &mut inner.buffer_bytes,
+        batch,
+        bytes,
+    )
 }
 
 /// Encode `rows` to a `metrics_exp_histogram` [`RecordBatch`] and append it. Empty input is a no-op.
@@ -2243,10 +2470,13 @@ fn push_exp_histogram_batch(
     if rows.is_empty() {
         return Ok(());
     }
-    inner.buffer_bytes += rows.iter().map(|r| r.approx_bytes()).sum::<usize>();
-    let batch = exp_histogram_rows_to_batch(&rows, promote)?;
-    inner.exp_histogram_buffer.push(batch);
-    Ok(())
+    let (batch, bytes) = fit_batch(exp_histogram_rows_to_batch(&rows, promote)?)?;
+    append_batch(
+        &mut inner.exp_histogram_buffer,
+        &mut inner.buffer_bytes,
+        batch,
+        bytes,
+    )
 }
 
 /// Encode `rows` to a `metrics_summary` [`RecordBatch`] and append it. Empty input is a no-op.
@@ -2254,10 +2484,13 @@ fn push_summary_batch(inner: &mut Inner, rows: Vec<SummaryRow>, promote: &[Strin
     if rows.is_empty() {
         return Ok(());
     }
-    inner.buffer_bytes += rows.iter().map(|r| r.approx_bytes()).sum::<usize>();
-    let batch = summary_rows_to_batch(&rows, promote)?;
-    inner.summary_buffer.push(batch);
-    Ok(())
+    let (batch, bytes) = fit_batch(summary_rows_to_batch(&rows, promote)?)?;
+    append_batch(
+        &mut inner.summary_buffer,
+        &mut inner.buffer_bytes,
+        batch,
+        bytes,
+    )
 }
 
 /// Total buffered row count across a table's frozen batches (for `stats()` and any row-count view).
@@ -2562,6 +2795,16 @@ pub struct FlushGauges {
     /// Time since the last ingest — or since open, when this handle has ingested nothing (so a buffer
     /// refilled by WAL replay counts as idle rather than as never-touched).
     pub idle_for: std::time::Duration,
+}
+
+/// A sealed segment that cannot be opened ([`Storage::verify_segments`]).
+#[derive(Debug, Clone)]
+pub struct UnreadableSegment {
+    pub table: Table,
+    /// Absolute path of the segment file.
+    pub path: PathBuf,
+    /// Why it failed (I/O or Parquet error text).
+    pub reason: String,
 }
 
 /// Outcome of a retention pass (ARCHITECTURE.md §7).
@@ -3494,6 +3737,9 @@ fn cleanup_orphans(dir: &Path, manifest: &Manifest, active_manifest: Option<u64>
                     }
                     continue; // never descend into a sidecar index
                 }
+                if d == dir && name == QUARANTINE_DIR {
+                    continue; // quarantined segments are kept on purpose, never swept
+                }
                 stack.push(path);
             } else if ext == "parquet" {
                 if !referenced.contains(&path) {
@@ -4380,6 +4626,47 @@ mod tests {
         assert_eq!(s.segments().len(), 1);
     }
 
+    /// Handoff finding 4: one-line ingests each became a ~60 KB Arrow batch (builder slack) while the
+    /// gauge charged a ~140-byte row estimate. Small batches must now be merged as they arrive, and
+    /// `buffer_bytes` must be exactly the Arrow memory the buffer holds.
+    #[test]
+    fn small_ingests_coalesce_and_the_gauge_is_the_arrow_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), WalMode::Off);
+        let n = 1000i64;
+        for i in 0..n {
+            s.ingest(
+                SIGNAL_LOGS,
+                b"l",
+                vec![row(i, "a", &format!("line {i}"))],
+                false,
+            )
+            .unwrap();
+        }
+        let inner = s.inner.lock().unwrap();
+        let held: usize = inner
+            .buffer
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        assert_eq!(inner.buffer_bytes, held, "the gauge is the Arrow size");
+        assert!(
+            inner.buffer.len() <= 16,
+            "{} batches for {n} one-row ingests: not coalesced",
+            inner.buffer.len()
+        );
+        assert!(
+            held < 400 * n as usize,
+            "{held} bytes for {n} short rows: builder slack is back"
+        );
+        drop(inner);
+        // Merging keeps append order.
+        let snap = s.buffer_snapshot().unwrap();
+        let t = ts_column(&snap, "time");
+        assert_eq!(snap.num_rows(), n as usize);
+        assert!((0..t.len()).all(|i| t.value(i) == i as i64));
+    }
+
     /// The gauges the flush scheduler's size/row/idle triggers read (`FlushGauges`): they must count
     /// every table's buffer, drop to zero on seal, and expose an idle clock that starts at open (so a
     /// replayed buffer is sealable without waiting for new traffic).
@@ -4837,6 +5124,43 @@ mod tests {
         assert!(!stray_tmp.exists(), "stray temp removed");
         assert!(real_path.exists(), "referenced segment survives");
         assert_eq!(s2.segments().len(), 1);
+    }
+
+    /// Handoff finding 1, end to end: a damaged manifest used to open as an empty database, and the
+    /// orphan sweep then deleted the segment files it no longer named. Both kinds of open must now
+    /// fail, and nothing on disk may change.
+    #[test]
+    fn damaged_manifest_fails_open_and_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = {
+            let s = open(dir.path(), WalMode::Always);
+            s.ingest(SIGNAL_LOGS, b"r1", vec![row(1, "a", "x")], true)
+                .unwrap();
+            dir.path()
+                .join(s.seal().unwrap().expect("segment").relative_path)
+        };
+        let manifest_path = dir.path().join("MANIFEST-000001");
+        for damage in [&b""[..], &b"some text over the manifest\n"[..]] {
+            std::fs::write(&manifest_path, damage).unwrap();
+            let rw = Storage::open(
+                dir.path(),
+                Compression::default(),
+                WalMode::Always,
+                Retention::none(),
+                MemoryBudget::default(),
+            );
+            assert!(rw.is_err(), "read-write open of a damaged manifest");
+            let ro = Storage::open_read_only(
+                dir.path(),
+                Compression::default(),
+                MemoryBudget::default(),
+            );
+            assert!(ro.is_err(), "read-only open of a damaged manifest");
+            assert!(
+                seg_path.exists(),
+                "the segment file survives the failed open"
+            );
+        }
     }
 
     #[test]

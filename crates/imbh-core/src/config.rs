@@ -122,10 +122,15 @@ pub enum Access {
 
 /// WAL fsync policy (ARCHITECTURE.md §7/§10.2).
 ///
-/// - `Always` — fsync every ingest before returning (durable receipts).
-/// - `Interval(d)` — fsync at most every `d`, on the flush scheduler's clock. Because the scheduler
-///   is opt-in ([`Maintenance::Background`] / [`Maintenance::Runtime`] — the embedder "no background
-///   threads" guarantee, §5), a `Manual` DB fsyncs only opportunistically, on `flush`/`close`.
+/// - `Always` — fsync every ingest before returning (durable receipts). This holds for the awaiting
+///   `Db::ingest_otlp_*` and for `BlockingDb::ingest_otlp_*`; the fail-fast `Db::try_ingest_otlp_*`
+///   never fsyncs inline under any mode (its receipt says `durable: false`), and an `Ingest::Async`
+///   receipt is only a queued acknowledgement.
+/// - `Interval(d)` — fsync at most every `d`, on the flush scheduler's clock. **The scheduler is
+///   opt-in** ([`Maintenance::Background`] / [`Maintenance::Runtime`] — the embedder "no background
+///   threads" guarantee, §5), so with the default [`Maintenance::Manual`] nothing runs that clock: the
+///   WAL is fsynced, and the buffer sealed, only when the host calls `flush` / `maintain` / `close`.
+///   The default `Interval(1s)` therefore means "once a second" only once a scheduler is configured.
 /// - `Off` — never fsync inline; durability follows the OS. The WAL frames are still written,
 ///   so a clean restart still replays them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +174,18 @@ impl Retention {
     }
 
     /// Also cap the total on-disk segment size (oldest dropped first).
+    ///
+    /// What the cap does and does not cover:
+    ///
+    /// - It counts **sealed segments only**. The WAL and the in-memory buffer — everything not yet
+    ///   sealed — are outside it, so with a long flush interval the directory can hold far more than
+    ///   the cap (all of it WAL) until the next seal.
+    /// - It is applied when retention runs (`maintain()` or the maintenance interval), right after
+    ///   the seal that pass makes — not on every ingest.
+    /// - It drops **whole segments**, oldest first, until the total fits, and it does not spare the
+    ///   newest: a single segment larger than the cap is dropped as soon as it is sealed. So keep
+    ///   segments well below the cap — a [`FlushPolicy`] size or interval trigger that seals at a
+    ///   fraction of it — or a small cap with a large flush interval loses everything at once.
     pub fn max_disk_bytes(mut self, bytes: u64) -> Self {
         self.max_disk_bytes = Some(bytes);
         self
@@ -222,6 +239,8 @@ impl Default for Retention {
 /// Carrying a [`tokio::runtime::Handle`] makes this enum non-`Copy` (it stays `Clone`).
 #[derive(Debug, Clone, Default)]
 pub enum Maintenance {
+    /// No background work at all (the default): nothing seals, applies retention, or fsyncs a
+    /// [`WalMode::Interval`] WAL until the host calls `flush` / `maintain` / `close`.
     #[default]
     Manual,
     Background(Duration),

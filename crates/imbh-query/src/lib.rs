@@ -381,6 +381,31 @@ pub struct TableInput {
     pub time_column: Option<&'static str>,
 }
 
+/// Convert a DataFusion execution error into an imbh [`Error`], lifting a typed error the scan raised
+/// back out of DataFusion's wrapping: an unreadable segment comes back as
+/// [`Error::unreadable_segment`] (path in [`Error::unreadable_segment_path`]) rather than as an opaque
+/// execution error, so a host can tell *which* file failed and quarantine it. Anything else stays a
+/// [`Error::query_execute`].
+///
+/// A streamed result's per-batch errors are DataFusion errors; pass them through this to get the same
+/// classification.
+pub fn exec_error(e: DataFusionError) -> Error {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+    while let Some(err) = cur {
+        if let Some(path) = err
+            .downcast_ref::<Error>()
+            .and_then(Error::unreadable_segment_path)
+        {
+            let why = err
+                .source()
+                .map_or_else(|| err.to_string(), |s| s.to_string());
+            return Error::unreadable_segment(path.to_path_buf(), why);
+        }
+        cur = err.source();
+    }
+    Error::query_execute(e)
+}
+
 /// Run SQL over the given tables (each = buffer snapshot ∪ sealed segments), with cost-gated
 /// Tantivy pruning applied through [`SegmentTableProvider`].
 #[cfg_attr(
@@ -415,7 +440,7 @@ pub async fn run_sql(
     let batches = df.collect().await.map_err(|e| {
         #[cfg(feature = "tracing")]
         tracing::error!(error = %e, "SQL execution failed");
-        Error::query_execute(e)
+        exec_error(e)
     })?;
     let scan = stats.snapshot();
     #[cfg(feature = "tracing")]
@@ -472,7 +497,7 @@ pub async fn run_sql_stream(
     let stream = df.execute_stream().await.map_err(|e| {
         #[cfg(feature = "tracing")]
         tracing::error!(error = %e, "SQL stream execution failed");
-        Error::query_execute(e)
+        exec_error(e)
     })?;
     Ok((stream, StreamStatsHandle(stats)))
 }

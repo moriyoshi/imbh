@@ -13,6 +13,61 @@ release aborts if it is missing or duplicated.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A damaged manifest no longer opens as an empty database and deletes every segment.** A
+  `MANIFEST-<n>` truncated to zero bytes or overwritten used to replay as zero frames, so `open()`
+  succeeded with every table empty and the orphan sweep then deleted all the segment files the
+  manifest no longer named. Replay is now strict: no intact checkpoint frame, a first frame that is
+  not a checkpoint, or a damaged frame followed by more data fails the open
+  (`OpenKind::CorruptManifest`, naming the log) before any file is touched; read-only opens refuse
+  too. Only a torn tail (the shapes a crash mid-append leaves) is still tolerated.
+- **The manifest writer no longer appends after a torn tail.** After a crash mid-append, the next
+  edit was appended *behind* the torn frame, where replay stopped — so on the following open that
+  edit was silently dropped and the segments it added swept as orphans. The writer now rolls to a
+  fresh checkpoint instead (also after a failed append). Numbered logs are written temp → rename, and
+  a missing `CURRENT` beside numbered logs adopts the newest intact one rather than reading as empty.
+- **`BlockingDb::ingest_otlp_*` honours `WalMode::Always`.** It called the never-fsync `try_` path,
+  so a blocking ingest under `WalMode::Always` was never fsynced and its receipt said
+  `durable: false`. It now fsyncs before returning like the awaiting API (under `Ingest::Async` it
+  stays fail-fast on a full queue). Hosts on the blocking API with `WalMode::Always` will see the
+  fsync cost they asked for.
+- **`close()` no longer waits up to a second for the maintenance scheduler.** With
+  `Maintenance::Background`/`Runtime`, `close()` waited for the loop's current one-second slice to
+  end; the sleep is now interrupted on close (and on dropping the last handle). Measured 400–1100 ms
+  → ~100 ms (the final seal).
+- **`DbStats::buffer_bytes` reports what the buffer holds, and one-line ingests no longer cost
+  ~60 KB each.** Each ingest request became its own Arrow batch, carrying its builders' spare
+  capacity (~60 KB for a one-row `logs` batch) while the gauge charged a ~140-byte row estimate. Built
+  batches are now shrunk to fit, small batches are merged as they arrive (O(log n) copies per row),
+  and the gauge is the buffered batches' Arrow memory size. 5000 one-line appends: process growth
+  59 KB → 750 bytes per append.
+- **A query that hits a damaged segment names the file.** The error was a bare
+  `Invalid Parquet file. Corrupt footer`; it is now `StorageKind::UnreadableSegment { path }`
+  (`Error::unreadable_segment_path()`), a server-side (non-user) error.
+
+### Added
+
+- **`Db::verify_segments()`** footer-checks every sealed segment and lists the unreadable ones
+  (`UnreadableSegment { table, path, reason }`); **`Db::quarantine_segment(path)`** takes one out of
+  service — out of the manifest, file moved to `<db>/quarantine/` (`QUARANTINE_DIR`) and kept — so
+  the rest of the table can be queried again. Both mirrored on `BlockingDb`.
+- **On-disk format version gate.** A manifest checkpoint may carry a `V` record; a build refuses a
+  database whose format is newer than `FORMAT_VERSION` with `OpenKind::UnsupportedFormat`, and older
+  releases refuse it because they reject unknown records. The current format (1) is deliberately
+  left unstamped, so databases stay openable by 0.9.x.
+- `imbh_query::exec_error` classifies a DataFusion error the same way the collect path does (for a
+  streamed result's per-batch errors).
+
+### Documentation
+
+- `WalMode`, `Maintenance::Manual` and `DbBuilder::wal`: with the default `Manual` maintenance,
+  `WalMode::Interval(d)` fsyncs (and the buffer seals) only on `flush`/`maintain`/`close`.
+- `Retention::max_disk_bytes`: counts sealed segments only (not the WAL or buffer), is applied when
+  retention runs, and drops whole segments — the newest too, if one alone is over the cap.
+- `Query::collect`: the result is held in memory unbounded; use `LIMIT` or `stream()`.
+- README FAQ: the workspace's `panic = "abort"` release profile does not apply to dependents.
+
 ## [0.9.0] - 2026-09-14
 
 > **The archives are at [`dist-v0.9.0`](https://github.com/moriyoshi/imbh/releases/tag/dist-v0.9.0),
