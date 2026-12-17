@@ -1,0 +1,267 @@
+format version: 1
+manifest pointer file: CURRENT
+manifest log file: MANIFEST-000001
+manifest checkpoint frame header: 500000003c3eb3491b93d4fa
+manifest checkpoint payload:
+R
+W	9
++	logs	logs/a.parquet	1	2	3
++	metrics_gauge	metrics_gauge/b.parquet	1	2	3
+manifest delta frame header: 390000009891fc0e2eec5773
+manifest delta payload:
+W	10
+-	logs	logs/a.parquet
++	spans	spans/c.parquet	1	2	3
+wal segment file: wal.00000001.log
+wal signals: logs=0 traces=1 metrics=2
+wal frame (lsn 7, traces, b"otlp"): 04000000dc706c8d549c9f330700000000000000016f746c70
+
+logs (promoting ["k8s.pod.name"]):
+  time: Timestamp(ns, "UTC") not null
+  observed_time: Timestamp(ns, "UTC") null
+  service: Dictionary(Int32, Utf8) null
+  severity_number: UInt8 not null
+  severity_text: Utf8 null
+  body: Utf8 not null
+  attributes: Utf8 not null
+  resource: Dictionary(Int32, Utf8) not null
+  scope: Dictionary(Int32, Utf8) not null
+  trace_id: FixedSizeBinary(16) null
+  span_id: FixedSizeBinary(8) null
+  flags: UInt32 not null
+  k8s.pod.name: Dictionary(Int32, Utf8) null
+message arrow_schema {
+  REQUIRED INT64 time (TIMESTAMP(NANOS,true));
+  OPTIONAL INT64 observed_time (TIMESTAMP(NANOS,true));
+  OPTIONAL BYTE_ARRAY service (STRING);
+  REQUIRED INT32 severity_number (INTEGER(8,false));
+  OPTIONAL BYTE_ARRAY severity_text (STRING);
+  REQUIRED BYTE_ARRAY body (STRING);
+  REQUIRED BYTE_ARRAY attributes (STRING);
+  REQUIRED BYTE_ARRAY resource (STRING);
+  REQUIRED BYTE_ARRAY scope (STRING);
+  OPTIONAL FIXED_LEN_BYTE_ARRAY (16) trace_id;
+  OPTIONAL FIXED_LEN_BYTE_ARRAY (8) span_id;
+  REQUIRED INT32 flags (INTEGER(32,false));
+  OPTIONAL BYTE_ARRAY k8s.pod.name (STRING);
+}
+
+spans (promoting ["k8s.pod.name"]):
+  trace_id: FixedSizeBinary(16) not null
+  span_id: FixedSizeBinary(8) not null
+  parent_span_id: FixedSizeBinary(8) null
+  name: Utf8 not null
+  kind: Utf8 not null
+  start_time: Timestamp(ns, "UTC") not null
+  duration_ns: UInt64 not null
+  status_code: Utf8 not null
+  status_message: Utf8 null
+  service: Dictionary(Int32, Utf8) null
+  attributes: Utf8 not null
+  resource: Dictionary(Int32, Utf8) not null
+  scope: Dictionary(Int32, Utf8) not null
+  events: Utf8 null
+  links: Utf8 null
+  trace_state: Utf8 null
+  flags: UInt32 not null
+  k8s.pod.name: Dictionary(Int32, Utf8) null
+message arrow_schema {
+  REQUIRED FIXED_LEN_BYTE_ARRAY (16) trace_id;
+  REQUIRED FIXED_LEN_BYTE_ARRAY (8) span_id;
+  OPTIONAL FIXED_LEN_BYTE_ARRAY (8) parent_span_id;
+  REQUIRED BYTE_ARRAY name (STRING);
+  REQUIRED BYTE_ARRAY kind (STRING);
+  REQUIRED INT64 start_time (TIMESTAMP(NANOS,true));
+  REQUIRED INT64 duration_ns (INTEGER(64,false));
+  REQUIRED BYTE_ARRAY status_code (STRING);
+  OPTIONAL BYTE_ARRAY status_message (STRING);
+  OPTIONAL BYTE_ARRAY service (STRING);
+  REQUIRED BYTE_ARRAY attributes (STRING);
+  REQUIRED BYTE_ARRAY resource (STRING);
+  REQUIRED BYTE_ARRAY scope (STRING);
+  OPTIONAL BYTE_ARRAY events (STRING);
+  OPTIONAL BYTE_ARRAY links (STRING);
+  OPTIONAL BYTE_ARRAY trace_state (STRING);
+  REQUIRED INT32 flags (INTEGER(32,false));
+  OPTIONAL BYTE_ARRAY k8s.pod.name (STRING);
+}
+
+metrics_gauge, metrics_sum (promoting ["k8s.pod.name"]):
+  time: Timestamp(ns, "UTC") not null
+  start_time: Timestamp(ns, "UTC") null
+  metric: Utf8 not null
+  unit: Utf8 not null
+  service: Dictionary(Int32, Utf8) null
+  attributes: Utf8 not null
+  resource: Dictionary(Int32, Utf8) not null
+  scope: Dictionary(Int32, Utf8) not null
+  flags: UInt32 not null
+  value: Float64 not null
+  temporality: Utf8 null
+  is_monotonic: Boolean null
+  exemplars: Utf8 not null
+  k8s.pod.name: Dictionary(Int32, Utf8) null
+message arrow_schema {
+  REQUIRED INT64 time (TIMESTAMP(NANOS,true));
+  OPTIONAL INT64 start_time (TIMESTAMP(NANOS,true));
+  REQUIRED BYTE_ARRAY metric (STRING);
+  REQUIRED BYTE_ARRAY unit (STRING);
+  OPTIONAL BYTE_ARRAY service (STRING);
+  REQUIRED BYTE_ARRAY attributes (STRING);
+  REQUIRED BYTE_ARRAY resource (STRING);
+  REQUIRED BYTE_ARRAY scope (STRING);
+  REQUIRED INT32 flags (INTEGER(32,false));
+  REQUIRED DOUBLE value;
+  OPTIONAL BYTE_ARRAY temporality (STRING);
+  OPTIONAL BOOLEAN is_monotonic;
+  REQUIRED BYTE_ARRAY exemplars (STRING);
+  OPTIONAL BYTE_ARRAY k8s.pod.name (STRING);
+}
+
+metrics_histogram (promoting ["k8s.pod.name"]):
+  time: Timestamp(ns, "UTC") not null
+  start_time: Timestamp(ns, "UTC") null
+  metric: Utf8 not null
+  unit: Utf8 not null
+  service: Dictionary(Int32, Utf8) null
+  attributes: Utf8 not null
+  resource: Dictionary(Int32, Utf8) not null
+  scope: Dictionary(Int32, Utf8) not null
+  flags: UInt32 not null
+  count: UInt64 not null
+  sum: Float64 null
+  min: Float64 null
+  max: Float64 null
+  explicit_bounds: List(Float64) not null
+  bucket_counts: List(UInt64) not null
+  temporality: Utf8 null
+  exemplars: Utf8 not null
+  k8s.pod.name: Dictionary(Int32, Utf8) null
+message arrow_schema {
+  REQUIRED INT64 time (TIMESTAMP(NANOS,true));
+  OPTIONAL INT64 start_time (TIMESTAMP(NANOS,true));
+  REQUIRED BYTE_ARRAY metric (STRING);
+  REQUIRED BYTE_ARRAY unit (STRING);
+  OPTIONAL BYTE_ARRAY service (STRING);
+  REQUIRED BYTE_ARRAY attributes (STRING);
+  REQUIRED BYTE_ARRAY resource (STRING);
+  REQUIRED BYTE_ARRAY scope (STRING);
+  REQUIRED INT32 flags (INTEGER(32,false));
+  REQUIRED INT64 count (INTEGER(64,false));
+  OPTIONAL DOUBLE sum;
+  OPTIONAL DOUBLE min;
+  OPTIONAL DOUBLE max;
+  REQUIRED group explicit_bounds (LIST) {
+    REPEATED group list {
+      OPTIONAL DOUBLE item;
+    }
+  }
+  REQUIRED group bucket_counts (LIST) {
+    REPEATED group list {
+      OPTIONAL INT64 item (INTEGER(64,false));
+    }
+  }
+  OPTIONAL BYTE_ARRAY temporality (STRING);
+  REQUIRED BYTE_ARRAY exemplars (STRING);
+  OPTIONAL BYTE_ARRAY k8s.pod.name (STRING);
+}
+
+metrics_exp_histogram (promoting ["k8s.pod.name"]):
+  time: Timestamp(ns, "UTC") not null
+  start_time: Timestamp(ns, "UTC") null
+  metric: Utf8 not null
+  unit: Utf8 not null
+  service: Dictionary(Int32, Utf8) null
+  attributes: Utf8 not null
+  resource: Dictionary(Int32, Utf8) not null
+  scope: Dictionary(Int32, Utf8) not null
+  flags: UInt32 not null
+  count: UInt64 not null
+  sum: Float64 null
+  min: Float64 null
+  max: Float64 null
+  scale: Int32 not null
+  zero_count: UInt64 not null
+  zero_threshold: Float64 not null
+  positive_offset: Int32 not null
+  positive_counts: List(UInt64) not null
+  negative_offset: Int32 not null
+  negative_counts: List(UInt64) not null
+  temporality: Utf8 null
+  exemplars: Utf8 not null
+  k8s.pod.name: Dictionary(Int32, Utf8) null
+message arrow_schema {
+  REQUIRED INT64 time (TIMESTAMP(NANOS,true));
+  OPTIONAL INT64 start_time (TIMESTAMP(NANOS,true));
+  REQUIRED BYTE_ARRAY metric (STRING);
+  REQUIRED BYTE_ARRAY unit (STRING);
+  OPTIONAL BYTE_ARRAY service (STRING);
+  REQUIRED BYTE_ARRAY attributes (STRING);
+  REQUIRED BYTE_ARRAY resource (STRING);
+  REQUIRED BYTE_ARRAY scope (STRING);
+  REQUIRED INT32 flags (INTEGER(32,false));
+  REQUIRED INT64 count (INTEGER(64,false));
+  OPTIONAL DOUBLE sum;
+  OPTIONAL DOUBLE min;
+  OPTIONAL DOUBLE max;
+  REQUIRED INT32 scale;
+  REQUIRED INT64 zero_count (INTEGER(64,false));
+  REQUIRED DOUBLE zero_threshold;
+  REQUIRED INT32 positive_offset;
+  REQUIRED group positive_counts (LIST) {
+    REPEATED group list {
+      OPTIONAL INT64 item (INTEGER(64,false));
+    }
+  }
+  REQUIRED INT32 negative_offset;
+  REQUIRED group negative_counts (LIST) {
+    REPEATED group list {
+      OPTIONAL INT64 item (INTEGER(64,false));
+    }
+  }
+  OPTIONAL BYTE_ARRAY temporality (STRING);
+  REQUIRED BYTE_ARRAY exemplars (STRING);
+  OPTIONAL BYTE_ARRAY k8s.pod.name (STRING);
+}
+
+metrics_summary (promoting ["k8s.pod.name"]):
+  time: Timestamp(ns, "UTC") not null
+  start_time: Timestamp(ns, "UTC") null
+  metric: Utf8 not null
+  unit: Utf8 not null
+  service: Dictionary(Int32, Utf8) null
+  attributes: Utf8 not null
+  resource: Dictionary(Int32, Utf8) not null
+  scope: Dictionary(Int32, Utf8) not null
+  flags: UInt32 not null
+  count: UInt64 not null
+  sum: Float64 not null
+  quantiles: List(Float64) not null
+  values: List(Float64) not null
+  temporality: Utf8 null
+  k8s.pod.name: Dictionary(Int32, Utf8) null
+message arrow_schema {
+  REQUIRED INT64 time (TIMESTAMP(NANOS,true));
+  OPTIONAL INT64 start_time (TIMESTAMP(NANOS,true));
+  REQUIRED BYTE_ARRAY metric (STRING);
+  REQUIRED BYTE_ARRAY unit (STRING);
+  OPTIONAL BYTE_ARRAY service (STRING);
+  REQUIRED BYTE_ARRAY attributes (STRING);
+  REQUIRED BYTE_ARRAY resource (STRING);
+  REQUIRED BYTE_ARRAY scope (STRING);
+  REQUIRED INT32 flags (INTEGER(32,false));
+  REQUIRED INT64 count (INTEGER(64,false));
+  REQUIRED DOUBLE sum;
+  REQUIRED group quantiles (LIST) {
+    REPEATED group list {
+      OPTIONAL DOUBLE item;
+    }
+  }
+  REQUIRED group values (LIST) {
+    REPEATED group list {
+      OPTIONAL DOUBLE item;
+    }
+  }
+  OPTIONAL BYTE_ARRAY temporality (STRING);
+  OPTIONAL BYTE_ARRAY k8s.pod.name (STRING);
+}

@@ -90,6 +90,18 @@ pub(crate) fn current_segment_path(dir: &Path) -> PathBuf {
         .unwrap_or_else(|| dir.join(segment_name(1)))
 }
 
+/// This module's part of the on-disk format, rendered for the format tripwire test in `lib.rs`: the
+/// segment naming, the signal tags, and one encoded frame.
+#[cfg(test)]
+pub(crate) fn format_sample() -> String {
+    let frame = encode_frame(7, SIGNAL_TRACES, b"otlp");
+    let hex: String = frame.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "wal segment file: {}\nwal signals: logs={SIGNAL_LOGS} traces={SIGNAL_TRACES} metrics={SIGNAL_METRICS}\nwal frame (lsn 7, traces, b\"otlp\"): {hex}\n",
+        segment_name(1)
+    )
+}
+
 /// Total on-disk size of every WAL segment in `dir` — the `wal_bytes()` gauge. Best-effort: a
 /// segment that races deletion just contributes 0.
 pub(crate) fn total_bytes(dir: &Path) -> u64 {

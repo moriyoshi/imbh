@@ -407,13 +407,27 @@ Metrics tables are **not** Tantivy-indexed (attr cardinality is low; dictionary/
   is what a build writes and the newest it opens; a newer one fails with
   `OpenKind::UnsupportedFormat { found, supported }`, and releases that predate the record refuse it
   too, because they reject unknown manifest records. Format 1 is left unstamped on purpose, so a
-  format-1 database stays openable by 0.9.x.
+  format-1 database stays openable by 0.9.x. **When to stamp** (decided 2026-12-18): at the first
+  change an older build would misread — that change bumps `FORMAT_VERSION` to 2, which starts the
+  stamping; not before, since stamping 1 would only lock 0.9.x out of databases it reads correctly.
+  So that the change cannot slip in unnoticed, `imbh-storage`'s `format_tripwire` test renders the
+  manifest and WAL encodings and every table's Arrow and Parquet schema and compares them with
+  `crates/imbh-storage/src/format.golden`; a mismatch forces the "can the previous release still read
+  this?" decision before the golden is regenerated (`IMBH_BLESS_FORMAT=1`). Left out: `db.info`
+  (readers skip unknown tags), pending records (versioned and discard-safe on their own), and `.tidx`
+  (an index a build cannot open is scanned around).
 - **Segment quarantine**: a damaged segment fails every query that must read it, with a typed
   `StorageKind::UnreadableSegment { path }` error (`Error::unreadable_segment_path`, lifted out of
   DataFusion's wrapping by `imbh_query::exec_error`). `Db::verify_segments` footer-checks every segment
-  (no data pages); `Db::quarantine_segment(path)` links the file into `<db>/quarantine/<relative
-  path>`, persists the manifest without it, then removes the original — never both gone at any crash
-  point. The orphan sweep never descends into `quarantine/`.
+  (no data pages; the footer's row count must equal the manifest's, and a `.tidx` must open with one
+  document per row); `Db::verify_segments_deep` also decodes every page, reads the page index and
+  bloom filters, and recomputes the `.tidx` checksums (`Index::validate_checksum`). Parquet pages carry
+  no CRC in imbh's files, so deep verify finds only damage that breaks decoding.
+  `Db::quarantine_segment(path)` links the file into `<db>/quarantine/<relative path>`, persists the
+  manifest without it, then removes the original — never both gone at any crash point. The orphan
+  sweep never descends into `quarantine/`. A `.tidx` that cannot be searched does **not** fail the
+  query: the provider scans that segment instead (its pushdowns are `Inexact`, so the result is the
+  same), since failing would let a derived accelerator take the table down.
 - **Partitioning**: `<table>/<UTC day>/` directories. Retention drops whole days plus manifest
   entries out of budget (oldest first). Out-of-order/late data lands in current segments; manifest
   time ranges may overlap and pruning uses ranges, not directory names.
@@ -421,7 +435,12 @@ Metrics tables are **not** Tantivy-indexed (attr cardinality is low; dictionary/
   index from the merged Parquet. Rebuild (vs. Tantivy segment merge) costs re-tokenization but
   makes row alignment correct by construction. Optional — a DB that never compacts is still
   correct. Built.
-- **Retention**: age + max-disk-bytes, oldest-first. Built.
+- **Retention**: age + max-disk-bytes, oldest-first. Built. The disk cap counts sealed segments
+  (Parquet + `.tidx`) and never spares the newest — a cap is a cap. To keep the unsealed tail it
+  cannot see small, a running scheduler adds a WAL-size seal trigger at `cap / 4` to the flush policy
+  (`resolve_flush`; a lower host trigger wins, an explicit `FlushPolicy::manual()` opts out) and runs
+  commit + retention right after each seal it makes, so the directory stays near 1.25x the cap and
+  segments stay well under it (decided 2026-12-18, from the embedder handoff's open questions).
 - **Directory fsync (platform note)**: every step above that makes a file *appear* (a new WAL segment,
   a `rename` of a Parquet temp into its day partition, the `CURRENT` swap) fsyncs the containing
   directory afterwards so the directory entry is durable, not just the file contents. That step is

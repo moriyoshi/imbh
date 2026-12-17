@@ -301,6 +301,35 @@ pub fn search_attr_eq(index_dir: &Path, key: &str, value: &str) -> Result<Vec<u6
     Ok(rows)
 }
 
+/// Check that a segment's index can be searched, and return how many documents it holds (one per
+/// Parquet row, so the caller can compare it with the segment's row count).
+///
+/// Always opens the index the way a search does — `meta.json`, the schema, a reader over every
+/// segment — which catches a missing, truncated, or garbled index directory. With `deep`, it also
+/// recomputes the checksum of every file the index's segments use ([`Index::validate_checksum`]),
+/// which catches a flipped byte inside an otherwise well-formed file; that reads the whole index.
+pub fn verify_index(index_dir: &Path, deep: bool) -> Result<u64> {
+    let index =
+        Index::open_in_dir(index_dir).map_err(|e| Error::storage_ctx("open tantivy index", e))?;
+    if deep {
+        let damaged = index
+            .validate_checksum()
+            .map_err(|e| Error::storage_ctx("validate tantivy checksums", e))?;
+        if !damaged.is_empty() {
+            let mut files: Vec<String> = damaged.iter().map(|p| p.display().to_string()).collect();
+            files.sort();
+            return Err(Error::storage_msg(format!(
+                "tantivy checksum mismatch in {}",
+                files.join(", ")
+            )));
+        }
+    }
+    let reader = index
+        .reader()
+        .map_err(|e| Error::storage_ctx("tantivy reader", e))?;
+    Ok(reader.searcher().num_docs())
+}
+
 /// Backslash-escape `\` and `.` in an attribute key so Tantivy's `split_json_path` yields it as a
 /// single literal path segment (mirroring how `add_object` indexed the flat key with `expand_dots`
 /// disabled). Without this, a dotted key like `http.route` would query a two-segment nested path
@@ -557,5 +586,35 @@ mod tests {
                 .collect();
             assert_eq!(via_index, via_fallback, "attr `{key}={value}` diverged");
         }
+    }
+
+    /// `verify_index` counts the documents of an intact index; the deep check finds a flipped byte
+    /// inside a segment file, which opening the index does not; and a missing `meta.json` fails both.
+    #[test]
+    fn verify_index_counts_documents_and_finds_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Vec<LogRow> = (0..50)
+            .map(|i| row(&format!("message number {i} with some words")))
+            .collect();
+        build_logs_index(dir.path(), &rows).unwrap();
+        assert_eq!(verify_index(dir.path(), false).unwrap(), 50);
+        assert_eq!(verify_index(dir.path(), true).unwrap(), 50);
+
+        // The largest file the segments use: flip one byte in its middle (not its footer).
+        let victim = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| !p.file_name().unwrap().to_string_lossy().ends_with(".json"))
+            .max_by_key(|p| std::fs::metadata(p).unwrap().len())
+            .unwrap();
+        let mut bytes = std::fs::read(&victim).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&victim, &bytes).unwrap();
+        let err = verify_index(dir.path(), true).expect_err("checksum mismatch");
+        assert!(err.to_string().contains("checksum"), "{err}");
+
+        std::fs::remove_file(dir.path().join("meta.json")).unwrap();
+        assert!(verify_index(dir.path(), false).is_err());
     }
 }

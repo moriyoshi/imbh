@@ -595,10 +595,12 @@ impl Db {
         Ok(())
     }
 
-    /// Check that every sealed segment can be opened (the file exists and its Parquet footer
-    /// parses), and list the ones that cannot. One footer read per segment, no data pages: it finds a
-    /// missing, truncated, or overwritten file, not a corrupt page inside an intact one — that
-    /// surfaces as a query error carrying the file ([`Error::unreadable_segment_path`]) instead.
+    /// Check that every sealed segment can be opened — the file exists, its Parquet footer parses
+    /// and holds the row count the manifest recorded, and its `.tidx` search index (if any) opens
+    /// with one document per row — and list the ones that cannot. The footer and index metadata
+    /// only, no data pages: it finds a missing, truncated, or overwritten file, not a corrupt page
+    /// inside an intact one. That surfaces as a query error carrying the file
+    /// ([`Error::unreadable_segment_path`]) instead, or up front from [`Db::verify_segments_deep`].
     /// Works on read-only handles too.
     ///
     /// A damaged segment fails every query that has to read it; [`Db::quarantine_segment`] takes it
@@ -606,6 +608,19 @@ impl Db {
     pub fn verify_segments(&self) -> Result<Vec<UnreadableSegment>> {
         self.ensure_open()?;
         self.storage.verify_segments()
+    }
+
+    /// [`Db::verify_segments`] plus everything a query could read: every data page of every column is
+    /// decoded, the page index and bloom filters are read, and every `.tidx` file's checksum is
+    /// recomputed. It reads the **whole database**, on the calling thread — run it at startup, from
+    /// a housekeeper, or on demand, not on a request path (from async code, inside
+    /// `spawn_blocking`). Works on read-only handles too.
+    ///
+    /// Parquet pages carry no checksum in the files imbh writes, so a flipped byte is found only when
+    /// it breaks decoding; one that still decodes to a well-typed value goes unnoticed.
+    pub fn verify_segments_deep(&self) -> Result<Vec<UnreadableSegment>> {
+        self.ensure_open()?;
+        self.storage.verify_segments_deep()
     }
 
     /// Take one damaged segment out of service: drop it from the manifest and move the file to
@@ -1321,17 +1336,19 @@ impl DbBuilder {
             // The flush policy decides *when* to seal; the maintenance interval decides how often
             // retention runs. A host that set no policy inherits the maintenance interval as its seal
             // cadence, which is exactly what the scheduler did before this knob existed.
+            // The durable policy, not the builder's: it is what `retain()` enforces.
+            let disk_budget = db.storage.retention().disk_budget();
             let worker = match &self.maintenance {
                 Maintenance::Background(interval) => {
                     let interval = *interval;
-                    let flush = resolve_flush(self.flush, interval);
+                    let flush = resolve_flush(self.flush, interval, disk_budget);
                     Some(MaintHandle::Thread(std::thread::spawn(move || {
                         run_maintenance(weak, wake, interval, flush)
                     })))
                 }
                 Maintenance::Runtime(handle, interval) => {
                     let interval = *interval;
-                    let flush = resolve_flush(self.flush, interval);
+                    let flush = resolve_flush(self.flush, interval, disk_budget);
                     Some(MaintHandle::Task(
                         handle.spawn(run_maintenance_async(weak, wake, interval, flush)),
                     ))
@@ -1579,17 +1596,40 @@ fn writer_tables(storage: &Storage, snap: &imbh_storage::QuerySnapshot) -> Vec<T
     tables
 }
 
+/// Under a disk cap, the scheduler seals once the WAL reaches this fraction of it
+/// ([`resolve_flush`]): `cap / 4`.
+const DISK_CAP_WAL_DIVISOR: u64 = 4;
+
 /// The flush policy the scheduler will actually run: the host's, or — when it configured maintenance
 /// but no policy — the default one with the maintenance interval as its seal cadence, which is what
 /// the scheduler did before `DbBuilder::flush` existed. An *explicit* `FlushPolicy::manual()` is
 /// honored as written and never gets an interval grafted on.
+///
+/// Under a [`Retention::max_disk_bytes`] cap the policy also gets a WAL-size trigger at a quarter of
+/// the cap (or keeps the host's own, if that is lower). The cap counts sealed segments only, and the
+/// WAL is the uncompressed tail it cannot see: without this a long flush interval lets the directory
+/// grow far past the cap, all of it WAL, and then seal one segment so large that retention drops it
+/// whole. Sealing at a fraction of the cap keeps the WAL small and every segment well under it. An
+/// explicit `manual()` policy is again left alone — the host asked that nothing seal on its own.
 fn resolve_flush(
     policy: Option<FlushPolicy>,
     maintenance_interval: std::time::Duration,
+    disk_budget: Option<u64>,
 ) -> FlushPolicy {
-    match policy {
+    let policy = match policy {
         Some(policy) => policy,
         None => FlushPolicy::default().or_interval(maintenance_interval),
+    };
+    match disk_budget {
+        Some(cap) if !policy.is_manual() => {
+            let wal = (cap / DISK_CAP_WAL_DIVISOR).max(1);
+            if policy.wal_bytes().is_some_and(|n| n <= wal) {
+                policy
+            } else {
+                policy.at_wal_bytes(wal)
+            }
+        }
+        _ => policy,
     }
 }
 
@@ -1665,7 +1705,13 @@ impl FlushScheduler {
         if seal {
             self.since_seal = std::time::Duration::ZERO;
             self.since_eval = std::time::Duration::ZERO;
-            let _ = db.storage.seal();
+            let sealed = matches!(db.storage.seal(), Ok(Some(_)));
+            // Under a disk cap, a new segment is what the cap is waiting to see: run step 3 now
+            // rather than up to a maintenance interval later, so the directory is back under the cap
+            // as soon as the WAL has become Parquet.
+            if sealed && db.storage.retention().disk_budget().is_some() {
+                self.since_retention = self.retention_interval;
+            }
         }
 
         // 2. The WAL fsync timer — what makes `WalMode::Interval(d)` mean something. `Always` already
@@ -2322,6 +2368,10 @@ impl BlockingDb {
     /// Mirrors [`Db::verify_segments`].
     pub fn verify_segments(&self) -> Result<Vec<UnreadableSegment>> {
         self.db.verify_segments()
+    }
+    /// Mirrors [`Db::verify_segments_deep`].
+    pub fn verify_segments_deep(&self) -> Result<Vec<UnreadableSegment>> {
+        self.db.verify_segments_deep()
     }
     /// Mirrors [`Db::quarantine_segment`].
     pub fn quarantine_segment(&self, path: impl AsRef<Path>) -> Result<Option<PathBuf>> {
@@ -5477,6 +5527,38 @@ mod tests {
         db.close().await.unwrap();
     }
 
+    /// A segment's `.tidx` is a derived accelerator: when it cannot be searched, a text query scans
+    /// the segment instead of failing, and returns the same rows. `verify_segments` still reports it.
+    #[cfg(feature = "search")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_damaged_search_index_costs_speed_not_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::builder(dir.path()).open().unwrap();
+        for (i, body) in ["disk error on sda", "all good", "error again"]
+            .into_iter()
+            .enumerate()
+        {
+            db.ingest_otlp_logs(&otlp_log("cart", body, i as u64 + 1))
+                .await
+                .unwrap();
+        }
+        db.flush().await.unwrap();
+        let q = "SELECT count(*) AS c FROM logs WHERE matches(body, 'error')";
+        assert_eq!(count(&db, q).await, 2);
+
+        let seg = db.segment_files(Table::Logs).unwrap().remove(0);
+        let tidx = seg.with_extension("tidx");
+        assert!(tidx.is_dir(), "the segment was indexed");
+        std::fs::remove_file(tidx.join("meta.json")).unwrap();
+
+        assert_eq!(count(&db, q).await, 2, "same rows from a plain scan");
+        let bad = db.verify_segments().unwrap();
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert_eq!(bad[0].path, seg);
+        assert!(bad[0].reason.contains("tidx"), "{}", bad[0].reason);
+        db.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn db_stats_engine_gauges() {
         let dir = tempfile::tempdir().unwrap();
@@ -7308,6 +7390,85 @@ mod tests {
             wait_until(SEAL_TIMEOUT, || db.storage.wal_bytes() < 4096),
             "sealing must let the WAL shrink, else the trigger would fire forever"
         );
+        db.close().await.unwrap();
+    }
+
+    /// Under a disk cap the policy gains a WAL trigger at a quarter of the cap, unless the host's own
+    /// is lower or the host chose `manual()`.
+    #[test]
+    fn a_disk_cap_adds_a_wal_trigger_to_the_flush_policy() {
+        let slow = std::time::Duration::from_secs(60);
+        let wal = |p: FlushPolicy| p.wal_bytes();
+        assert_eq!(wal(resolve_flush(None, slow, None)), None);
+        assert_eq!(wal(resolve_flush(None, slow, Some(400))), Some(100));
+        let own = |n| Some(FlushPolicy::default().at_wal_bytes(n));
+        assert_eq!(wal(resolve_flush(own(50), slow, Some(400))), Some(50));
+        assert_eq!(wal(resolve_flush(own(1000), slow, Some(400))), Some(100));
+        assert_eq!(wal(resolve_flush(None, slow, Some(0))), Some(1));
+        let manual = resolve_flush(Some(FlushPolicy::manual()), slow, Some(400));
+        assert_eq!(manual, FlushPolicy::manual(), "manual stays manual");
+    }
+
+    /// The disk cap seals the WAL before it outgrows the cap and applies retention straight after —
+    /// here, on a maintenance interval far too long to have done either.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disk_cap_seals_the_wal_early_and_retains_right_after() {
+        const CAP: u64 = 64 << 10; // WAL trigger at 16 KiB.
+        let dir = tempfile::tempdir().unwrap();
+        // An old segment already over the cap, sealed by hand with no scheduler running.
+        let old = {
+            let db = Db::builder(dir.path())
+                .retention(Retention::none().max_disk_bytes(CAP))
+                .open()
+                .unwrap();
+            let mut x = 0x9E37_79B9_7F4A_7C15u64;
+            for i in 0..200u64 {
+                let body: String = (0..64)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        format!("{:016x}", x)
+                    })
+                    .collect();
+                db.ingest_otlp_logs(&otlp_log("cart", &body, i + 1))
+                    .await
+                    .unwrap();
+            }
+            db.flush().await.unwrap();
+            db.close().await.unwrap();
+            let segs = db.segments();
+            assert_eq!(segs.len(), 1);
+            segs[0].relative_path.clone()
+        };
+        let old_size = std::fs::metadata(dir.path().join(&old)).unwrap().len();
+        assert!(old_size > CAP, "{old_size} bytes is over the cap");
+
+        let db = Db::builder(dir.path())
+            .retention(Retention::none().max_disk_bytes(CAP))
+            .maintenance(Maintenance::Background(SLOW_MAINTENANCE))
+            .flush(FlushPolicy::default().tick(std::time::Duration::from_millis(10)))
+            .open()
+            .unwrap();
+        assert_eq!(db.segments().len(), 1, "nothing has applied the cap yet");
+        // ~20 KiB of WAL from small, compressible rows: over the 16 KiB trigger, far under the
+        // buffer's own size trigger, and a segment well under the cap.
+        let body = "x".repeat(2048);
+        for i in 0..10u64 {
+            db.ingest_otlp_logs(&otlp_log("cart", &body, 1_000 + i))
+                .await
+                .unwrap();
+        }
+        assert!(
+            wait_until(SEAL_TIMEOUT, || {
+                let segs = db.segments();
+                !segs.is_empty() && segs.iter().all(|s| s.relative_path != old)
+            }),
+            "the WAL trigger sealed and retention dropped the old segment: {:?}",
+            db.segments()
+        );
+        assert_eq!(count(&db, "SELECT count(*) AS c FROM logs").await, 10);
+        assert!(db.storage.wal_bytes() < CAP / 4);
         db.close().await.unwrap();
     }
 

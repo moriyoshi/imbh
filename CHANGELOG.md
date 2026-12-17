@@ -27,14 +27,20 @@ release aborts if it is missing or duplicated.
   `IMBH_DOCKER_DAEMON_E2E=1`, so the default test path stays daemon-free:
   `IMBH_DOCKER_DAEMON_E2E=1 cargo test -p imbh-server --test docker_plugin_daemon -- --ignored --nocapture`.
   `docker-plugin/build.sh` now honours `CARGO_TARGET_DIR` and an optional `PLUGIN_STAMP`.
-- **`Db::verify_segments()`** footer-checks every sealed segment and lists the unreadable ones
-  (`UnreadableSegment { table, path, reason }`); **`Db::quarantine_segment(path)`** takes one out of
-  service — out of the manifest, file moved to `<db>/quarantine/` (`QUARANTINE_DIR`) and kept — so
-  the rest of the table can be queried again. Both mirrored on `BlockingDb`.
+- **`Db::verify_segments()`** footer-checks every sealed segment (the footer parses and holds the
+  row count the manifest recorded; the `.tidx` index, if any, opens with one document per row) and
+  lists the failures (`UnreadableSegment { table, path, reason }`); **`Db::verify_segments_deep()`**
+  also decodes every data page, reads the page index and bloom filters, and recomputes every `.tidx`
+  file's checksum — the whole database, so off the request path. **`Db::quarantine_segment(path)`**
+  takes one out of service — out of the manifest, file moved to `<db>/quarantine/`
+  (`QUARANTINE_DIR`) and kept — so the rest of the table can be queried again. All mirrored on
+  `BlockingDb`.
 - **On-disk format version gate.** A manifest checkpoint may carry a `V` record; a build refuses a
   database whose format is newer than `FORMAT_VERSION` with `OpenKind::UnsupportedFormat`, and older
   releases refuse it because they reject unknown records. The current format (1) is deliberately
-  left unstamped, so databases stay openable by 0.9.x.
+  left unstamped, so databases stay openable by 0.9.x; a tripwire test (`format_tripwire`, against
+  `crates/imbh-storage/src/format.golden`) pins the manifest and WAL encodings and every table's
+  Arrow/Parquet schema, so the format cannot change without someone deciding whether to bump it.
 - `imbh_query::exec_error` classifies a DataFusion error the same way the collect path does (for a
   streamed result's per-batch errors).
 
@@ -60,6 +66,13 @@ release aborts if it is missing or duplicated.
   `count(*)` ~4.9x faster and spans `hex(trace_id) = …` ~3.1x faster at 60 segments. As a
   consequence `ScanStats::bytes_scanned` now counts only the projected columns, and reads ~0 for a
   `count(*)`.
+- **A disk cap now bounds the WAL too, when a scheduler runs.** With `Retention::max_disk_bytes(cap)`
+  and `Maintenance::Background`/`Runtime`, the flush policy gains a WAL-size trigger at `cap / 4`
+  (a lower `at_wal_bytes` of the host's own wins; an explicit `FlushPolicy::manual()` opts out), and
+  retention runs right after each seal the scheduler makes instead of on the next maintenance
+  interval. Before, a long flush interval let the directory fill with WAL far past the cap, then
+  sealed one segment so large that retention dropped it whole. The cap still counts sealed segments
+  and still drops the newest when one alone is over it.
 - **The TUI fetches a trace's waterfall once the cursor settles** (a 120 ms debounce, which `Enter`
   skips) and keeps the last 16 in an LRU, so holding down-arrow on the Traces list no longer issues
   one `traces().get()` per row.
@@ -100,13 +113,18 @@ release aborts if it is missing or duplicated.
 - **A query that hits a damaged segment names the file.** The error was a bare
   `Invalid Parquet file. Corrupt footer`; it is now `StorageKind::UnreadableSegment { path }`
   (`Error::unreadable_segment_path()`), a server-side (non-user) error.
+- **A damaged `.tidx` search index no longer fails text and attribute queries.** The index is derived
+  from its segment and every predicate it serves is re-checked above the scan, so a segment whose
+  index cannot be searched is now scanned instead (a `tracing` warning names it), with the same
+  result. `verify_segments` reports it.
 
 ### Documentation
 
 - `WalMode`, `Maintenance::Manual` and `DbBuilder::wal`: with the default `Manual` maintenance,
   `WalMode::Interval(d)` fsyncs (and the buffer seals) only on `flush`/`maintain`/`close`.
-- `Retention::max_disk_bytes`: counts sealed segments only (not the WAL or buffer), is applied when
-  retention runs, and drops whole segments — the newest too, if one alone is over the cap.
+- `Retention::max_disk_bytes`: counts sealed segments (not the WAL or buffer), drops whole segments
+  — the newest too, if one alone is over the cap — and, without a scheduler, is applied only by
+  `maintain()`.
 - `Query::collect`: the result is held in memory unbounded; use `LIMIT` or `stream()`.
 - README FAQ: the workspace's `panic = "abort"` release profile does not apply to dependents.
 
