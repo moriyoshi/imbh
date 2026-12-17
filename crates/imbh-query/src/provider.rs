@@ -399,8 +399,9 @@ struct SegmentBatchIter {
     range_probes: Vec<ColumnRangeProbe>,
     time_column: Option<String>,
     has_constraint: bool,
-    /// The reader for the segment currently being drained, one batch at a time.
-    current: Option<ParquetRecordBatchReader>,
+    /// The reader for the segment currently being drained, one batch at a time, and that segment's
+    /// file (so a read error can name it).
+    current: Option<(ParquetRecordBatchReader, PathBuf)>,
 }
 
 impl SegmentBatchIter {
@@ -454,14 +455,10 @@ impl Iterator for SegmentBatchIter {
         }
         loop {
             // 2. Drain the currently-open segment one batch per call.
-            if let Some(reader) = self.current.as_mut() {
+            if let Some((reader, path)) = self.current.as_mut() {
                 match reader.next() {
                     Some(Ok(b)) => return Some(self.account(b)),
-                    Some(Err(e)) => {
-                        return Some(Err(DataFusionError::Execution(format!(
-                            "parquet read: {e}"
-                        ))));
-                    }
+                    Some(Err(e)) => return Some(Err(unreadable(path, e))),
                     None => self.current = None, // segment exhausted → advance
                 }
             }
@@ -529,7 +526,7 @@ impl Iterator for SegmentBatchIter {
                     scan_span.record("pruned", false);
                     #[cfg(test)]
                     prune_counters::READ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    self.current = Some(reader);
+                    self.current = Some((reader, seg.parquet_path.clone()));
                     // loop: drain the reader we just opened
                 }
                 Err(e) => return Some(Err(e)),
@@ -1154,11 +1151,12 @@ fn open_segment(
     bloom_probes: &[(String, Vec<Vec<u8>>)],
     range_probes: &[ColumnRangeProbe],
 ) -> DFResult<Option<ParquetRecordBatchReader>> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| DataFusionError::Execution(format!("open segment {}: {e}", path.display())))?;
-    let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|e| DataFusionError::Execution(format!("parquet reader: {e}")))?;
-    if !bloom_probes.is_empty() && bloom_rules_out(&builder, bloom_probes)? {
+    let file = std::fs::File::open(path).map_err(|e| unreadable(path, e))?;
+    let mut builder =
+        ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| unreadable(path, e))?;
+    if !bloom_probes.is_empty()
+        && bloom_rules_out(&builder, bloom_probes).map_err(|e| unreadable(path, e))?
+    {
         return Ok(None);
     }
     match surviving_row_groups(&builder, range_probes) {
@@ -1176,10 +1174,18 @@ fn open_segment(
             }
         },
     }
-    let reader = builder
-        .build()
-        .map_err(|e| DataFusionError::Execution(format!("parquet build: {e}")))?;
+    let reader = builder.build().map_err(|e| unreadable(path, e))?;
     Ok(Some(reader))
+}
+
+/// A segment file that cannot be opened or decoded, as a typed [`imbh_core::Error`] naming it
+/// ([`imbh_core::Error::unreadable_segment`]) — so the error says *which* file, and a host can
+/// quarantine exactly that one. [`crate::exec_error`] lifts it back out of DataFusion's wrapping.
+fn unreadable(
+    path: &std::path::Path,
+    e: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> DataFusionError {
+    df_err(imbh_core::Error::unreadable_segment(path, e))
 }
 
 /// `true` iff some probe `(column, values)` has its **whole candidate set** *proven absent* from the

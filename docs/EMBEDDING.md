@@ -36,8 +36,9 @@ db.ingest_otlp_metrics(&bytes).await?;  // ExportMetricsServiceRequest (gauge, s
 ```
 
 `ingest_*` awaits until the batch is *accepted* (buffered + WAL-appended); under
-`WalMode::Always` it also fsyncs, so `receipt.durable == true`. `try_ingest_*` never blocks and
-never fsyncs. Confirm durability with `db.durable_through().await >= receipt.lsn` or force it with
+`WalMode::Always` it also fsyncs, so `receipt.durable == true` (the blocking facade's
+`ingest_otlp_*` does the same). `try_ingest_*` never blocks and never fsyncs, whatever the WAL mode.
+Confirm durability with `db.durable_through().await >= receipt.lsn` or force it with
 `db.flush().await`.
 
 **Self-observation via the SDK exporter** (optional `imbh-otel-exporter` crate): wire an in-process
@@ -157,6 +158,19 @@ honors `WalMode::Interval(d)` — with no scheduler running, an interval-mode WA
 `flush()`/`close()`. Rows are queryable from the buffer either way; sealing is what puts them in
 Parquet and lets the WAL be reclaimed.
 
+**With the defaults nothing happens in the background.** `Maintenance::Manual` + `WalMode::Interval(1s)`
+means no seal and no fsync while the process idles — the "1s" only takes effect once a scheduler runs.
+Likewise `Retention::max_disk_bytes` counts sealed segments only (not the WAL or the buffer), is applied
+when retention runs, and drops whole segments oldest-first — the newest too, if one segment alone is
+over the cap. Seal at a fraction of the cap (a `FlushPolicy` size or interval trigger) so a segment
+never outgrows it.
+
+**A damaged segment** fails every query that reads it, with an error naming the file
+(`err.unreadable_segment_path()`). `db.verify_segments()` finds missing/truncated segments up front
+(one footer read each); `db.quarantine_segment(path)` drops one from the manifest and moves the file
+to `<db>/quarantine/`, so the rest of the table reads again. A damaged **manifest** makes `open()` fail
+— before anything on disk is touched — rather than opening an empty database.
+
 The reference `imbhd` server runs that scheduler by default (`IMBH_FLUSH`, default `interval=5s`) and
 also exposes these over HTTP (`GET /stats`, `POST /admin/{flush,compact}`).
 
@@ -165,6 +179,8 @@ also exposes these over HTTP (`GET /stats`, `POST /admin/{flush,compact}`).
 - **Memory** is governed by one `MemoryBudget` (buffer byte-cap + DataFusion pool + Tantivy writer
   heap). The buffer is bounded by *bytes*, not rows — per-record `attributes` JSON dominates
   (§6.1); promote hot keys or lower the seal threshold if steady RSS bites.
+- **Results**: `sql(…).collect()` holds the whole result in memory, unbounded by the budget — put a
+  `LIMIT` on open-ended queries or use `stream()`.
 - **Durability vs throughput**: `WalMode::Always` (durable per-ingest, fsync cost) →
   `Interval(1s)` (default) → `Off` (OS-flush only).
 - **Compression**: `Compression::Zstd(level)` (default 3) or `Lz4` (pure-Rust) for segments.

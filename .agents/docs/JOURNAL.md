@@ -7632,3 +7632,65 @@ explicit message; the failure was outside the pipeline. The run's separate
 archives carry the run-generated copy, so it does not affect what was published here.
 
 Docs not committed.
+
+## An embedder's fault report, worked through: manifest damage, blocking durability, buffer memory, close latency, bad segments (2026-12-17)
+
+Source: an external handoff (`.agents-workspace/tmp/handoff-imbh/HANDOFF.md`, with repro programs) from
+someone embedding imbh as a per-machine log store at `a7c02c4` (v0.9.0 + 4). All six findings
+reproduced; all are fixed or answered on `main`'s working tree (uncommitted). The repro suite was
+rebuilt against the tree and rerun; before/after is in `.agents-workspace/tmp/repro-after.txt`.
+
+### Findings and what was done
+
+1. **Damaged manifest → empty DB → segments deleted.** `scan_frames` stopped at the first bad frame
+   and returned what it had, which for a truncated or overwritten log is *nothing*; `replay` turned
+   that into `Manifest::default()`, and `cleanup_orphans` then deleted every segment. Replay is now
+   strict (no intact first frame / first frame not a checkpoint / damaged frame followed by data →
+   `CorruptManifest`), and the only tolerated damage is a torn tail (runs past EOF, ends at EOF, or
+   zero fill after it). Read-only opens refuse too.
+   - **A second, unreported bug of the same family:** after a crash mid-append, `open()` set
+     `log_bytes` to the file length (torn bytes included) and the next `persist` appended *after* the
+     torn frame — where replay stops. So the next-but-one open silently lost that edit and swept its
+     segments, after the WAL frames had already been reclaimed. The writer now carries
+     `needs_checkpoint` (set by a torn tail at open, or a failed append) and rolls instead of appending.
+   - Missing `CURRENT` beside numbered logs: adopt the newest *intact* log (writer restores
+     `CURRENT`). Numbered logs are now written temp → rename so a reader can never adopt a half-written
+     first log — without that, the fallback would race the very first seal.
+2. **`BlockingDb` ingest never fsynced.** It called `try_ingest_*` (documented never-fsync), and
+   ARCHITECTURE §10.12 even listed it as a deviation — but nothing on `BlockingDb` or `WalMode` said
+   so. It now calls `ingest_*_inner(body, true)` directly (synchronous already; no runtime hop). Under
+   `Ingest::Async` it stays fail-fast rather than parking the thread.
+3. **No format version.** Added a `V\t<n>` manifest record + `FORMAT_VERSION` (=1) +
+   `OpenKind::UnsupportedFormat`. **Format 1 is deliberately unstamped**: v0.9.x rejects unknown
+   manifest records, so stamping `V\t1` today would make every database unopenable by 0.9 for no
+   layout change. The useful property comes for free: the first real bump stamps `V\t2`, which both
+   this build (typed error) and 0.9 (unknown record) refuse. If a visible marker is wanted now, that
+   is a one-line change in `checkpoint_edit` — at the cost of downgrades.
+4. **`buffer_bytes` 400x low.** Two causes, both fixed: (a) `finish()` keeps builder capacity
+   (~1024 values/column) — now `shrink_to_fit` per column, then charge `get_array_memory_size`;
+   (b) even shrunk, a one-row `logs` batch is ~2 KB of Arrow structure, and the fragmentation from
+   the 60 KB temporaries kept RSS at ~39 KB/append after (a) alone. **Coalescing** (binary-counter
+   merge of the last two batches while `prev.rows <= last.rows`, capped 8192 rows / 1 MiB) fixed it:
+   5000 one-line appends, RSS growth 59,296 → 750 bytes/append; gauge 139 → 140 bytes/append, but now
+   that number *is* the Arrow size (exact; asserted in a test). Lesson: shrinking alone was not
+   enough; per-batch count was the real lever.
+5. **`close()` waits up to 1 s.** The scheduler slept in fixed 1 s slices and checked `closed`
+   after. `MaintWake` (Condvar for the thread loop, `Notify` with a stored permit for the task loop)
+   is fired by `close()` and by `Drop for Db`. 400–1100 ms → ~100 ms (the final seal).
+6. **One bad segment fails every query, no path.** Segment open/read/bloom errors are now
+   `StorageKind::UnreadableSegment { path }` (5xx, not a user error), lifted out of DataFusion's
+   wrapping by `imbh_query::exec_error` (walks `source()` and downcasts). Added `verify_segments`
+   (footer check per segment) and `quarantine_segment` (link into `quarantine/` → persist manifest →
+   remove original; the orphan sweep skips `quarantine/`). Not done: an auto-skip mode — partial
+   results by default felt wrong; the host decides.
+
+Smaller notes, docs only: disk budget scope (`Retention::max_disk_bytes`), defaults do nothing in the
+background (`WalMode`, `Maintenance::Manual`, `DbBuilder::wal`, EMBEDDING.md), `panic = "abort"`
+applies to this workspace's binaries only (README FAQ — Cargo ignores dependency profiles), and
+`Query::collect` is unbounded.
+
+### Merge note
+
+PR #65 (`chore/tackle-todos-2026-10`) also rewrites `open_segment` and `SegmentBatchIter` (projection
+pushdown) — expect a small conflict there: keep its `ProjectionMask` changes and re-apply the
+`unreadable(path, e)` error mapping and the `(reader, path)` `current` tuple.

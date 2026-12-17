@@ -108,7 +108,10 @@ pub use imbh_attrstats as attrstats;
 pub use imbh_storage::pending::PendingRewrite;
 #[cfg(feature = "compaction")]
 pub use imbh_storage::{CompactionReport, prepare_pending};
-pub use imbh_storage::{FlushGauges, PendingReport, SnapshotInfo, TableStats};
+pub use imbh_storage::{
+    FORMAT_VERSION, FlushGauges, PendingReport, QUARANTINE_DIR, SnapshotInfo, TableStats,
+    UnreadableSegment,
+};
 #[cfg(feature = "ingest")]
 use ingest_queue::{IngestChannel, IngestJob};
 
@@ -154,6 +157,10 @@ pub struct Db {
     /// for an in-flight scheduled seal to finish before returning (a clean shutdown). `None` when no
     /// background maintenance worker was spawned.
     maintenance_handle: Mutex<Option<MaintHandle>>,
+    /// Wakes the background maintenance worker out of its sleep when this handle closes or drops, so
+    /// `close()` costs the final seal rather than up to a whole scheduler slice. Shared (`Arc`) with
+    /// the worker, which holds only a `Weak<Db>` and so cannot reach it through the handle.
+    maintenance_wake: Arc<MaintWake>,
     /// The opt-in async-ingest queue (`Ingest::Async`). `Some` routes every ingest through the
     /// background worker; `None` (the default) keeps ingest fully inline on the caller's thread
     /// (ARCHITECTURE.md §5/§10.5).
@@ -232,6 +239,50 @@ struct ReaderCache {
 enum MaintHandle {
     Thread(std::thread::JoinHandle<()>),
     Task(tokio::task::JoinHandle<()>),
+}
+
+/// The maintenance worker's interruptible sleep: a `Condvar` for the owned-thread loop and a tokio
+/// `Notify` for the runtime-task loop, both fired by [`MaintWake::wake`]. Without it the worker only
+/// noticed `closed` at the end of its current slice, so every `close()` of a database with a
+/// scheduler waited up to a second (handoff finding 5).
+#[derive(Default)]
+struct MaintWake {
+    woken: Mutex<bool>,
+    cv: std::sync::Condvar,
+    notify: tokio::sync::Notify,
+}
+
+impl MaintWake {
+    /// Wake the worker now and make every later sleep return at once. Idempotent.
+    fn wake(&self) {
+        *self.woken.lock().unwrap() = true;
+        self.cv.notify_all();
+        // `notify_one` stores a permit when the task is not parked yet, so a wake that races the
+        // task's next sleep is not lost.
+        self.notify.notify_one();
+    }
+
+    /// Sleep for `d`, or until [`Self::wake`].
+    fn sleep(&self, d: std::time::Duration) {
+        let woken = self.woken.lock().unwrap();
+        let _ = self.cv.wait_timeout_while(woken, d, |woken| !*woken);
+    }
+
+    /// Async twin of [`Self::sleep`].
+    async fn sleep_async(&self, d: std::time::Duration) {
+        if *self.woken.lock().unwrap() {
+            return;
+        }
+        let _ = tokio::time::timeout(d, self.notify.notified()).await;
+    }
+}
+
+impl Drop for Db {
+    /// Dropping the last handle without `close()` stops the maintenance worker promptly too (it holds
+    /// a `Weak<Db>` and exits when the upgrade fails), instead of after its current slice.
+    fn drop(&mut self) {
+        self.maintenance_wake.wake();
+    }
 }
 
 impl Db {
@@ -313,8 +364,10 @@ impl Db {
     }
 
     /// Fail-fast ingest that never blocks and never fsyncs inline, so its receipt is never
-    /// `durable` (ARCHITECTURE.md §10.5). Under `Ingest::Async` it enqueues without ever awaiting (the
-    /// `Block` policy degrades to fail-fast on this path).
+    /// `durable` (ARCHITECTURE.md §10.5) — **even under [`WalMode::Always`]**: durability then rests
+    /// on a later [`Db::flush`] / [`Db::close`] or the WAL timer. Use [`Self::ingest_otlp_logs`] (or
+    /// [`BlockingDb::ingest_otlp_logs`]) for a durable receipt. Under `Ingest::Async` it enqueues
+    /// without ever awaiting (the `Block` policy degrades to fail-fast on this path).
     #[cfg(feature = "ingest")]
     pub fn try_ingest_otlp_logs(&self, body: &[u8]) -> Result<IngestReceipt> {
         self.ingest_logs_inner(body, false)
@@ -536,6 +589,42 @@ impl Db {
         self.ensure_writable()?;
         self.storage.seal()?;
         Ok(())
+    }
+
+    /// Check that every sealed segment can be opened (the file exists and its Parquet footer
+    /// parses), and list the ones that cannot. One footer read per segment, no data pages: it finds a
+    /// missing, truncated, or overwritten file, not a corrupt page inside an intact one — that
+    /// surfaces as a query error carrying the file ([`Error::unreadable_segment_path`]) instead.
+    /// Works on read-only handles too.
+    ///
+    /// A damaged segment fails every query that has to read it; [`Db::quarantine_segment`] takes it
+    /// out of service so the rest of the table can be read again.
+    pub fn verify_segments(&self) -> Result<Vec<UnreadableSegment>> {
+        self.ensure_open()?;
+        self.storage.verify_segments()
+    }
+
+    /// Take one damaged segment out of service: drop it from the manifest and move the file to
+    /// `<db>/`[`QUARANTINE_DIR`]`/<its relative path>`, kept rather than deleted. Queries over the rest
+    /// of the table work again; that segment's rows are gone from them. `path` is the absolute path
+    /// [`Db::verify_segments`] or [`Error::unreadable_segment_path`] reports (a path relative to the
+    /// database directory works too). Returns the file's new location, or `None` when no live
+    /// segment has that path. Read-write handles only.
+    ///
+    /// ```no_run
+    /// # async fn demo(db: std::sync::Arc<imbh::Db>) -> imbh::Result<()> {
+    /// match db.sql("SELECT count(*) FROM logs").collect().await {
+    ///     Err(e) if e.unreadable_segment_path().is_some() => {
+    ///         let path = e.unreadable_segment_path().unwrap().to_path_buf();
+    ///         db.quarantine_segment(&path)?; // then retry the query
+    ///     }
+    ///     other => { other?; }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn quarantine_segment(&self, path: impl AsRef<Path>) -> Result<Option<PathBuf>> {
+        self.ensure_writable()?;
+        self.storage.quarantine_segment(path.as_ref())
     }
 
     /// Run maintenance: seal the buffer, then apply retention (ARCHITECTURE.md §5/§10.2). This is the
@@ -835,6 +924,7 @@ impl Db {
         // scheduled seal in flight finishes before we seal a final time — no seal runs concurrently
         // with, or after, this. (Take the handle out of the lock first, then join/await outside it.)
         let handle = self.maintenance_handle.lock().unwrap().take();
+        self.maintenance_wake.wake();
         match handle {
             Some(MaintHandle::Thread(h)) => {
                 let _ = h.join();
@@ -952,6 +1042,12 @@ impl DbBuilder {
     }
 
     /// WAL fsync policy (ARCHITECTURE.md §7/§10.2). Ignored for in-memory DBs.
+    ///
+    /// **`WalMode::Interval(d)` needs a scheduler.** With the default [`Maintenance::Manual`] nothing
+    /// runs in the background, so nothing is fsynced (and nothing sealed) while the process idles —
+    /// only on [`Db::flush`] / [`Db::maintain`] / [`Db::close`]. Pair `Interval` with
+    /// [`Maintenance::Background`] or [`Maintenance::Runtime`] for a real once-every-`d` fsync, or use
+    /// `WalMode::Always` for a durable receipt per ingest.
     pub fn wal(mut self, mode: WalMode) -> Self {
         self.wal = mode;
         self
@@ -1157,6 +1253,7 @@ impl DbBuilder {
             closed: AtomicBool::new(false),
             blocking_rt: OnceLock::new(),
             maintenance_handle: Mutex::new(None),
+            maintenance_wake: Arc::new(MaintWake::default()),
             #[cfg(feature = "ingest")]
             ingest: ingest_chan.clone(),
             #[cfg(feature = "ingest")]
@@ -1186,6 +1283,7 @@ impl DbBuilder {
         // no-op there). `Background` owns an OS thread; `Runtime` schedules onto the host runtime.
         if !self.in_memory && access == Access::ReadWrite {
             let weak = Arc::downgrade(&db);
+            let wake = Arc::clone(&db.maintenance_wake);
             // The flush policy decides *when* to seal; the maintenance interval decides how often
             // retention runs. A host that set no policy inherits the maintenance interval as its seal
             // cadence, which is exactly what the scheduler did before this knob existed.
@@ -1194,14 +1292,14 @@ impl DbBuilder {
                     let interval = *interval;
                     let flush = resolve_flush(self.flush, interval);
                     Some(MaintHandle::Thread(std::thread::spawn(move || {
-                        run_maintenance(weak, interval, flush)
+                        run_maintenance(weak, wake, interval, flush)
                     })))
                 }
                 Maintenance::Runtime(handle, interval) => {
                     let interval = *interval;
                     let flush = resolve_flush(self.flush, interval);
                     Some(MaintHandle::Task(
-                        handle.spawn(run_maintenance_async(weak, interval, flush)),
+                        handle.spawn(run_maintenance_async(weak, wake, interval, flush)),
                     ))
                 }
                 Maintenance::Manual => None,
@@ -1231,6 +1329,11 @@ pub struct Query {
 #[cfg(feature = "query")]
 impl Query {
     /// Execute the query and collect all result batches.
+    ///
+    /// **The whole result is held in memory, unbounded.** A `SELECT *` over a large table collects
+    /// every row (and the memory budget does not cap it — it bounds query *operators*, not the
+    /// result). Put a `LIMIT` on open-ended queries, or use [`Query::stream`], which yields batches
+    /// with bounded memory.
     ///
     /// The batches are **owned, segment-independent allocations** (see [`Query::collect_with_schema`]
     /// for the full invariant): they remain valid for the lifetime of the `RecordBatch` regardless of
@@ -1460,10 +1563,10 @@ fn resolve_flush(
 /// bookkeeping for the flush policy's periodic trigger, the WAL fsync timer, and the retention pass,
 /// so the sync (owned-thread) and async (host-runtime) loops differ only in how they sleep.
 ///
-/// Sleeping happens in slices of at most a second even when the policy's tick is longer, so `close()`
-/// never waits a whole tick for the loop to notice the `closed` flag. The policy's tick therefore
-/// throttles only the *gauge* evaluation — the one part that costs a lock (and, with a WAL-size
-/// trigger, a directory scan).
+/// Sleeping happens in slices of at most a second even when the policy's tick is longer, so the
+/// time-based triggers are checked at a steady cadence. The policy's tick therefore throttles only the
+/// *gauge* evaluation — the one part that costs a lock (and, with a WAL-size trigger, a directory
+/// scan). `close()` does not wait for a slice to end: it interrupts the sleep through [`MaintWake`].
 struct FlushScheduler {
     policy: FlushPolicy,
     /// How often the buffer gauges are evaluated (the policy's effective tick).
@@ -1477,7 +1580,7 @@ struct FlushScheduler {
 }
 
 impl FlushScheduler {
-    /// A second: the coarsest sleep that still keeps `close()` prompt.
+    /// A second: the coarsest sleep between checks of the time-based triggers.
     const MAX_SLICE: std::time::Duration = std::time::Duration::from_secs(1);
 
     fn new(policy: FlushPolicy, retention_interval: std::time::Duration) -> Self {
@@ -1565,15 +1668,20 @@ impl FlushScheduler {
 }
 
 /// The background-maintenance loop (ARCHITECTURE.md §5), on an owned thread. Sleeps in slices of at
-/// most a second to notice a close / drop promptly, and on each slice lets the [`FlushScheduler`] do
+/// most a second — cut short by [`MaintWake`] on close / drop — and on each slice lets the [`FlushScheduler`] do
 /// what has come due: seal per `flush`, fsync an interval-mode WAL, and — every `interval` — commit
 /// prepared rewrites and apply retention. Exits when the last `Db` handle is dropped (the `Weak` fails to upgrade) or the DB is
 /// closed.
-fn run_maintenance(weak: Weak<Db>, interval: std::time::Duration, flush: FlushPolicy) {
+fn run_maintenance(
+    weak: Weak<Db>,
+    wake: Arc<MaintWake>,
+    interval: std::time::Duration,
+    flush: FlushPolicy,
+) {
     let mut sched = FlushScheduler::new(flush, interval);
     loop {
         let slice = sched.slice();
-        std::thread::sleep(slice);
+        wake.sleep(slice);
         let Some(inner) = weak.upgrade() else {
             break; // all Db handles dropped
         };
@@ -1589,11 +1697,16 @@ fn run_maintenance(weak: Weak<Db>, interval: std::time::Duration, flush: FlushPo
 /// same [`FlushScheduler`], but scheduled on a host-provided tokio runtime (via `tokio::time::sleep`)
 /// instead of an owned OS thread. `close()` awaits the returned task, so shutdown stays synchronous
 /// with any in-flight seal.
-async fn run_maintenance_async(weak: Weak<Db>, interval: std::time::Duration, flush: FlushPolicy) {
+async fn run_maintenance_async(
+    weak: Weak<Db>,
+    wake: Arc<MaintWake>,
+    interval: std::time::Duration,
+    flush: FlushPolicy,
+) {
     let mut sched = FlushScheduler::new(flush, interval);
     loop {
         let slice = sched.slice();
-        tokio::time::sleep(slice).await;
+        wake.sleep_async(slice).await;
         let Some(inner) = weak.upgrade() else {
             break; // all Db handles dropped
         };
@@ -2122,23 +2235,34 @@ impl IngestReceipt {
 
 /// The blocking facade (ARCHITECTURE.md §10.12): a mirror of the async `Db` API for sync hosts, running
 /// each call on an owned current-thread runtime.
+///
+/// **Ingest mirrors the awaiting `Db::ingest_otlp_*`, not `try_ingest_otlp_*`**, in durability: under
+/// [`WalMode::Always`] each call fsyncs the WAL before returning and its receipt is `durable` (before
+/// this, it silently took the never-fsync path). Under `Ingest::Async` it stays fail-fast — a full
+/// queue returns the backpressure error instead of parking the calling thread.
 pub struct BlockingDb {
     db: Arc<Db>,
     rt: Arc<tokio::runtime::Runtime>,
 }
 
 impl BlockingDb {
+    // The inline path is synchronous already, so these call it directly with `sync_now = true` — the
+    // fsync policy of the awaiting API — rather than through the runtime.
+
+    /// Ingest an OTLP/logs request; durable on return under [`WalMode::Always`].
     #[cfg(feature = "ingest")]
     pub fn ingest_otlp_logs(&self, body: &[u8]) -> Result<IngestReceipt> {
-        self.db.try_ingest_otlp_logs(body)
+        self.db.ingest_logs_inner(body, true)
     }
+    /// Ingest an OTLP/traces request; durable on return under [`WalMode::Always`].
     #[cfg(feature = "ingest")]
     pub fn ingest_otlp_traces(&self, body: &[u8]) -> Result<IngestReceipt> {
-        self.db.try_ingest_otlp_traces(body)
+        self.db.ingest_traces_inner(body, true)
     }
+    /// Ingest an OTLP/metrics request; durable on return under [`WalMode::Always`].
     #[cfg(feature = "ingest")]
     pub fn ingest_otlp_metrics(&self, body: &[u8]) -> Result<IngestReceipt> {
-        self.db.try_ingest_otlp_metrics(body)
+        self.db.ingest_metrics_inner(body, true)
     }
     /// Run SQL and collect the result batches.
     #[cfg(feature = "query")]
@@ -2160,6 +2284,14 @@ impl BlockingDb {
     }
     pub fn set_promote(&self, promote: Promote) -> Result<()> {
         self.rt.block_on(self.db.set_promote(promote))
+    }
+    /// Mirrors [`Db::verify_segments`].
+    pub fn verify_segments(&self) -> Result<Vec<UnreadableSegment>> {
+        self.db.verify_segments()
+    }
+    /// Mirrors [`Db::quarantine_segment`].
+    pub fn quarantine_segment(&self, path: impl AsRef<Path>) -> Result<Option<PathBuf>> {
+        self.db.quarantine_segment(path)
     }
     /// Mirrors [`Db::commit_pending`].
     pub fn commit_pending(&self) -> Result<PendingReport> {
@@ -2204,7 +2336,10 @@ impl BlockingDb {
 #[derive(Debug, Clone)]
 pub struct DbStats {
     pub tables: Vec<TableStats>,
-    /// Approximate live heap held by the mutable ingest buffers (all tables), in bytes.
+    /// Arrow memory held by the mutable ingest buffers (all tables), in bytes — the size of the
+    /// buffered batches themselves. Allocator overhead and memory the allocator keeps after a seal
+    /// are not included, so process RSS reads somewhat higher. Small ingests are merged as they
+    /// arrive, so this stays proportional to the data rather than to the number of requests.
     pub buffer_bytes: usize,
     /// On-disk WAL size in bytes (0 for in-memory / WAL-off DBs).
     pub wal_bytes: u64,
@@ -4933,6 +5068,33 @@ mod tests {
         );
     }
 
+    /// Handoff finding 2: `BlockingDb` ingest used to call the never-fsync `try_ingest_*` path, so
+    /// a host that opened with `WalMode::Always` and used the blocking handle got `durable: false`
+    /// receipts and no fsync. It must honour the WAL mode like the awaiting API does.
+    #[test]
+    fn blocking_ingest_is_durable_under_wal_always() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::builder(dir.path()).wal(WalMode::Always).open().unwrap();
+        let b = db.blocking();
+        let r = b.ingest_otlp_logs(&otlp_log("cart", "hello", 1)).unwrap();
+        assert!(
+            r.durable,
+            "WalMode::Always: a blocking ingest is durable on return"
+        );
+        assert_eq!(b.stats().unwrap().durable_lsn, r.lsn);
+        let r = b
+            .ingest_otlp_traces(&otlp_trace("cart", "op", 1, 1, 2, 0))
+            .unwrap();
+        assert!(r.durable, "traces too");
+
+        // The fail-fast path keeps its documented contract.
+        let r = db
+            .try_ingest_otlp_logs(&otlp_log("cart", "again", 2))
+            .unwrap();
+        assert!(!r.durable, "try_ingest never fsyncs inline");
+        b.close().unwrap();
+    }
+
     #[test]
     fn blocking_facade_works() {
         // A plain sync test: no #[tokio::test], no async context — the whole point of `blocking()`.
@@ -5208,6 +5370,77 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap()
             .value(0)
+    }
+
+    /// Handoff finding 6: one truncated segment made every query on the table fail with a Parquet
+    /// error that named no file, and there was no way back. Now the error carries the file, the cheap
+    /// check finds it, and quarantining it brings the rest of the table back — with the damaged file
+    /// kept (and not swept by the next open).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_damaged_segment_is_named_found_and_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::builder(dir.path()).open().unwrap();
+        for part in 0..3u64 {
+            db.ingest_otlp_logs(&otlp_log("cart", &format!("part {part}"), part + 1))
+                .await
+                .unwrap();
+            db.flush().await.unwrap();
+        }
+        let segs = db.segment_files(Table::Logs).unwrap();
+        assert_eq!(segs.len(), 3);
+        assert!(db.verify_segments().unwrap().is_empty(), "all intact");
+        let victim = segs[1].clone();
+        let len = std::fs::metadata(&victim).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&victim)
+            .unwrap()
+            .set_len(len / 2)
+            .unwrap();
+
+        let err = db
+            .sql("SELECT count(*) AS c FROM logs")
+            .collect()
+            .await
+            .expect_err("the damaged segment fails the scan");
+        assert_eq!(
+            err.unreadable_segment_path(),
+            Some(victim.as_path()),
+            "the error names the file: {err}"
+        );
+        assert!(err.to_string().contains(&victim.display().to_string()));
+        assert!(
+            !err.is_user_error(),
+            "a damaged file is a server-side error"
+        );
+
+        let bad = db.verify_segments().unwrap();
+        assert_eq!(bad.len(), 1);
+        assert_eq!((bad[0].table, &bad[0].path), (Table::Logs, &victim));
+
+        let moved = db
+            .quarantine_segment(&victim)
+            .unwrap()
+            .expect("quarantined");
+        assert!(moved.starts_with(dir.path().join(QUARANTINE_DIR)));
+        assert!(moved.exists() && !victim.exists());
+        assert_eq!(count(&db, "SELECT count(*) AS c FROM logs").await, 2);
+        assert!(db.verify_segments().unwrap().is_empty());
+        assert_eq!(
+            db.quarantine_segment(&victim).unwrap(),
+            None,
+            "already gone"
+        );
+        db.close().await.unwrap();
+        drop(db);
+
+        let db = Db::builder(dir.path()).open().unwrap();
+        assert!(
+            moved.exists(),
+            "the orphan sweep leaves the quarantine alone"
+        );
+        assert_eq!(count(&db, "SELECT count(*) AS c FROM logs").await, 2);
+        db.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7130,6 +7363,36 @@ mod tests {
         );
         assert!(db.segments().is_empty(), "the fsync timer must not seal");
         db.close().await.unwrap();
+    }
+
+    /// Handoff finding 5: with a scheduler configured, `close()` used to wait for the maintenance
+    /// loop's current one-second slice to end before it could even start the final seal. The wake
+    /// must cut that short, on both the owned-thread and the host-runtime loop. (The bound is loose on
+    /// purpose; the old code took ~900 ms here, an empty final seal takes a few.)
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_does_not_wait_for_the_maintenance_slice() {
+        use tokio::runtime::Handle;
+        let interval = std::time::Duration::from_secs(60);
+        for maintenance in [
+            Maintenance::Background(interval),
+            Maintenance::Runtime(Handle::current(), interval),
+        ] {
+            let label = format!("{maintenance:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::builder(dir.path())
+                .maintenance(maintenance)
+                .open()
+                .unwrap();
+            // Let the worker park in its sleep.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let started = std::time::Instant::now();
+            db.close().await.unwrap();
+            let took = started.elapsed();
+            assert!(
+                took < std::time::Duration::from_millis(500),
+                "{label}: close() took {took:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
