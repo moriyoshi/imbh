@@ -7761,3 +7761,56 @@ open on 2026-08-06, the differential runner and the daemon measurements were not
 
 Docs updated: ARCHITECTURE §5/§7/§7.1/§7.2/§9.2/§10/§10.16.2, CHANGELOG `[Unreleased]`,
 `docs/DOCKER_LOG_DRIVER.md`. Nothing committed.
+
+## The fault report's three follow-ups: format-version policy, disk cap vs. WAL, deep verify (2026-12-18)
+
+Closes the three TODO items the 2026-12-17 handoff work left open.
+
+### Format version: decided, and made hard to forget
+
+* Kept format 1 unstamped. Stamping it now would only lock 0.9.x out of databases it reads
+  correctly; the version earns its keep at the first change an older build would *misread*, which
+  bumps to 2 and starts the stamping.
+* The risk with "decide later" is that nobody notices the later. `format_tripwire` (imbh-storage)
+  renders the manifest framing + every record type, the WAL framing + signal tags, and every table's
+  Arrow and Parquet schema, and compares with `src/format.golden`. A mismatch's message is the
+  decision: can the previous release read this? yes → regenerate (`IMBH_BLESS_FORMAT=1`); no → bump.
+* Deliberately outside the tripwire: `db.info` (unknown tags skipped), pending records (own `VERSION`,
+  discard-safe), `.tidx` (see below: an unopenable index is now scanned around).
+* An Arrow/Parquet bump that only reprints a type trips it too. Accepted: regenerating is one command,
+  and a dependency bump is exactly when someone should glance at the Parquet mapping.
+* The golden read strips CRLF, since a Windows checkout may convert it.
+
+### Disk cap vs. the unsealed tail
+
+* The handoff's two questions: seal early when the WAL nears the cap? spare the just-sealed segment?
+  Answers: yes, and no.
+* `resolve_flush` gives the scheduler a WAL trigger at `cap / 4` (min with the host's own; explicit
+  `manual()` untouched — the host asked that nothing seal on its own). A seal rotates the WAL and
+  unlinks the covered files, so the WAL drops to ~0 and the trigger cannot refire every tick.
+* After any scheduler seal under a cap, step 3 (commit pending, then retain) runs that same tick
+  instead of up to a maintenance interval later. Commit-before-retain ordering is kept by reusing
+  step 3 rather than calling `retain()` directly.
+* Not sparing the newest: a cap that sometimes isn't is worse than one whose failure mode is documented
+  and now hard to reach (segments are sealed at ≤ ~cap/4 of raw WAL).
+* Rejected: counting WAL bytes in `retain()`'s total. It would evict old segments to make room for WAL
+  that is about to shrink several-fold when sealed — over-eviction.
+
+### Deep verify, and the `.tidx` gap it exposed
+
+* `verify_segments` (cheap) gained two checks: the footer's row count must equal the manifest's (finds
+  a segment file swapped for another intact one, which the footer parse alone passes), and a `.tidx`
+  must open with one document per row.
+* `verify_segments_deep`: page index (`PageIndexPolicy::Optional`), every bloom filter, a full decode
+  with a row count, and tantivy's `Index::validate_checksum` over the sidecar. Parquet pages carry no
+  CRC in our files, so a flip that still decodes is invisible; documented rather than adding page
+  checksums (a write-path change and a format question in its own right).
+* Gap found while writing it: a damaged `.tidx` failed every `matches`/attr-equality query on the
+  table, with an error naming no file. The index is derived and all its pushdowns are `Inexact`, so the
+  provider now scans that segment instead (warning under `tracing`). Mutation-checked: making the
+  error surface again fails `a_damaged_search_index_costs_speed_not_answers`.
+* All three new behaviour tests were mutation-checked (disable the WAL trigger, disable retain-after-
+  seal, re-surface the index error): each fails without its fix.
+
+Docs updated: ARCHITECTURE §7, `docs/EMBEDDING.md`, CHANGELOG `[Unreleased]`, `Retention::max_disk_bytes`
+rustdoc; TODO items removed. Nothing committed.

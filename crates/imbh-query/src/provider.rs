@@ -559,11 +559,23 @@ impl Iterator for SegmentBatchIter {
             }
             // `row_selection_for` records `index_hits`/`hit_fraction`/`row_selection` onto the current
             // (`scan_span`) span when it derives a selection.
+            //
+            // A `.tidx` that cannot be searched (missing files, a garbled `meta.json`, a damaged
+            // posting list) costs speed, not answers: the index is derived from the segment, every
+            // predicate it serves is pushed down `Inexact` and re-checked above the scan, so a plain
+            // scan of this segment returns the same rows. Failing the query instead would let one
+            // damaged accelerator take the whole table down. `verify_segments` reports the index.
             let selection =
-                match row_selection_for(&seg, &self.terms, &self.not_terms, &self.attr_probes) {
-                    Ok(s) => s,
-                    Err(e) => return Some(Err(e)),
-                };
+                row_selection_for(&seg, &self.terms, &self.not_terms, &self.attr_probes)
+                    .inspect_err(|_e| {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(
+                            segment = %seg.parquet_path.display(),
+                            error = %_e,
+                            "segment index unusable; scanning the segment instead"
+                        );
+                    })
+                    .unwrap_or_default();
             let columns = self.mask_columns.then_some(&self.schema);
             match open_segment(
                 &seg.parquet_path,

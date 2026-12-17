@@ -160,14 +160,19 @@ Parquet and lets the WAL be reclaimed.
 
 **With the defaults nothing happens in the background.** `Maintenance::Manual` + `WalMode::Interval(1s)`
 means no seal and no fsync while the process idles — the "1s" only takes effect once a scheduler runs.
-Likewise `Retention::max_disk_bytes` counts sealed segments only (not the WAL or the buffer), is applied
-when retention runs, and drops whole segments oldest-first — the newest too, if one segment alone is
-over the cap. Seal at a fraction of the cap (a `FlushPolicy` size or interval trigger) so a segment
-never outgrows it.
+Likewise `Retention::max_disk_bytes` counts sealed segments (not the WAL or the buffer) and drops
+whole segments oldest-first — the newest too, if one segment alone is over the cap. With a scheduler
+running, the cap also seals once the WAL reaches a quarter of it and applies retention right after,
+so the directory stays near 1.25x the cap. `FlushPolicy::manual()` opts out of the early seal
+(retention still runs on the maintenance interval), and with no scheduler the cap is applied only by
+`maintain()`; either way, sealing at a fraction of the cap is then up to you.
 
 **A damaged segment** fails every query that reads it, with an error naming the file
-(`err.unreadable_segment_path()`). `db.verify_segments()` finds missing/truncated segments up front
-(one footer read each); `db.quarantine_segment(path)` drops one from the manifest and moves the file
+(`err.unreadable_segment_path()`). `db.verify_segments()` finds missing, truncated, or swapped
+segments up front (one footer read each); `db.verify_segments_deep()` decodes every page too — the
+whole database, so run it at startup or from a housekeeper, not per request. A damaged search index
+only slows queries down (the segment is scanned instead), but is reported the same way.
+`db.quarantine_segment(path)` drops one from the manifest and moves the file
 to `<db>/quarantine/`, so the rest of the table reads again. A damaged **manifest** makes `open()` fail
 — before anything on disk is touched — rather than opening an empty database.
 

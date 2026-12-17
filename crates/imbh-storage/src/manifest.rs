@@ -755,6 +755,49 @@ impl ManifestWriter {
     }
 }
 
+/// This module's part of the on-disk format, rendered for the format tripwire test in `lib.rs`: the
+/// file names, one framed checkpoint, and one delta, covering every record type.
+#[cfg(test)]
+pub(crate) fn format_sample() -> String {
+    let seg = |path: &str| SegmentRef {
+        relative_path: path.to_owned(),
+        min_time_unix_nano: 1,
+        max_time_unix_nano: 2,
+        rows: 3,
+    };
+    let mut state = Manifest {
+        watermark: 9,
+        ..Manifest::default()
+    };
+    state.logs.push(seg("logs/a.parquet"));
+    state
+        .metrics
+        .insert(Table::MetricsGauge, vec![seg("metrics_gauge/b.parquet")]);
+    let delta = Edit {
+        watermark: Some(10),
+        removed: vec![(Table::Logs, "logs/a.parquet".to_owned())],
+        added: vec![(Table::Spans, seg("spans/c.parquet"))],
+        ..Edit::default()
+    };
+    let mut out = format!(
+        "manifest pointer file: {CURRENT_FILE}\nmanifest log file: {}\n",
+        manifest_name(1)
+    );
+    for (what, edit) in [("checkpoint", checkpoint_edit(&state)), ("delta", delta)] {
+        let framed = frame(&encode_edit(&edit));
+        let header: String = framed[..HEADER]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let _ = write!(
+            out,
+            "manifest {what} frame header: {header}\nmanifest {what} payload:\n{}",
+            String::from_utf8_lossy(&framed[HEADER..])
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

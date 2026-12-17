@@ -177,15 +177,20 @@ impl Retention {
     ///
     /// What the cap does and does not cover:
     ///
-    /// - It counts **sealed segments only**. The WAL and the in-memory buffer — everything not yet
-    ///   sealed — are outside it, so with a long flush interval the directory can hold far more than
-    ///   the cap (all of it WAL) until the next seal.
-    /// - It is applied when retention runs (`maintain()` or the maintenance interval), right after
-    ///   the seal that pass makes — not on every ingest.
+    /// - It counts **sealed segments** (each Parquet file and its search index). The WAL and the
+    ///   in-memory buffer — everything not yet sealed — are outside it.
+    /// - To keep that unsealed tail small, a background scheduler (`Maintenance::Background` /
+    ///   `Runtime`) seals once the WAL reaches **a quarter of the cap**, on top of the host's
+    ///   [`FlushPolicy`] (a lower [`FlushPolicy::at_wal_bytes`] of the host's own wins), and applies
+    ///   retention right after each seal it makes. The directory then stays near 1.25× the cap. An
+    ///   explicit [`FlushPolicy::manual`] opts out: nothing seals until the host calls `flush()` or
+    ///   `maintain()`, and the WAL grows unbounded until then. Without a scheduler the cap is applied
+    ///   only when the host calls `maintain()`.
     /// - It drops **whole segments**, oldest first, until the total fits, and it does not spare the
-    ///   newest: a single segment larger than the cap is dropped as soon as it is sealed. So keep
-    ///   segments well below the cap — a [`FlushPolicy`] size or interval trigger that seals at a
-    ///   fraction of it — or a small cap with a large flush interval loses everything at once.
+    ///   newest — a cap is a cap. A single segment larger than the cap is dropped as soon as it is
+    ///   sealed; the WAL trigger above keeps segments well under it, but a host that seals by hand
+    ///   (`manual`, or `maintain()` with no scheduler) must do the same, or a small cap with rare
+    ///   seals loses everything at once.
     pub fn max_disk_bytes(mut self, bytes: u64) -> Self {
         self.max_disk_bytes = Some(bytes);
         self

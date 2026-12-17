@@ -1595,28 +1595,41 @@ impl Storage {
         }
     }
 
-    /// Check that every sealed segment can be opened: the file exists and its Parquet footer and
-    /// schema parse. Returns the segments that fail, oldest-listed first; empty when all are fine.
+    /// Check that every sealed segment can be opened: the file exists, its Parquet footer and schema
+    /// parse, and the footer's row count is the one the manifest recorded; and, where the segment has
+    /// a `.tidx` search index, that the index opens and holds one document per row. Returns the
+    /// segments that fail, oldest-listed first; empty when all are fine.
     ///
-    /// This is the cheap check — one footer read per segment, no data pages — so it catches a missing,
-    /// truncated, or overwritten file (the usual damage) but not a corrupt data page in an otherwise
-    /// intact file. That shows up as a query error instead, which names the file
-    /// ([`Error::unreadable_segment`]). Either way the remedy is [`Self::quarantine_segment`].
+    /// This is the cheap check — the footer and the index metadata, no data pages — so it catches a
+    /// missing, truncated, or overwritten file (the usual damage) but not a corrupt data page in an
+    /// otherwise intact file. That shows up as a query error instead, which names the file
+    /// ([`Error::unreadable_segment`]), or is found up front by [`Self::verify_segments_deep`].
+    /// Either way the remedy is [`Self::quarantine_segment`].
     pub fn verify_segments(&self) -> Result<Vec<UnreadableSegment>> {
+        self.verify(false)
+    }
+
+    /// [`Self::verify_segments`] plus every byte a query could read: each segment's page index and
+    /// bloom filters are read, every data page of every column is decoded (and the decoded row count
+    /// compared with the manifest), and every file of its `.tidx` index has its checksum recomputed.
+    ///
+    /// This reads the **whole database** — run it off the ingest path (at startup, from a
+    /// housekeeper, on demand), not per request. Parquet pages carry no checksum in the files imbh
+    /// writes, so a flipped byte is found only when it breaks decoding (a compressed page fails to
+    /// decompress, an encoding runs past its buffer); one that decodes to a different value of the
+    /// right type is beyond any check short of a stored digest.
+    pub fn verify_segments_deep(&self) -> Result<Vec<UnreadableSegment>> {
+        self.verify(true)
+    }
+
+    fn verify(&self, deep: bool) -> Result<Vec<UnreadableSegment>> {
         let Some(dir) = self.dir.clone() else {
             return Ok(Vec::new());
         };
         let mut bad = Vec::new();
         for (table, seg) in self.manifest_segments()? {
             let path = dir.join(&seg.relative_path);
-            let check = std::fs::File::open(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|f| {
-                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(f)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                });
-            if let Err(reason) = check {
+            if let Err(reason) = check_segment(&path, seg.rows, deep) {
                 bad.push(UnreadableSegment {
                     table,
                     path,
@@ -2914,13 +2927,13 @@ pub struct FlushGauges {
     pub idle_for: std::time::Duration,
 }
 
-/// A sealed segment that cannot be opened ([`Storage::verify_segments`]).
+/// A sealed segment that fails [`Storage::verify_segments`] or [`Storage::verify_segments_deep`].
 #[derive(Debug, Clone)]
 pub struct UnreadableSegment {
     pub table: Table,
     /// Absolute path of the segment file.
     pub path: PathBuf,
-    /// Why it failed (I/O or Parquet error text).
+    /// Why it failed: the I/O, Parquet, or index error, or the row counts that disagree.
     pub reason: String,
 }
 
@@ -2929,6 +2942,74 @@ pub struct UnreadableSegment {
 pub struct RetentionReport {
     pub segments_dropped: u64,
     pub bytes_freed: u64,
+}
+
+/// One segment's [`Storage::verify_segments`] check: `Err` carries why it fails. See that method
+/// (and [`Storage::verify_segments_deep`] for `deep`) for what is read.
+fn check_segment(path: &Path, rows: u64, deep: bool) -> std::result::Result<(), String> {
+    use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+    use parquet::file::metadata::PageIndexPolicy;
+
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    // The page index is written by default but optional in the format: read it when it is there.
+    let options = ArrowReaderOptions::new().with_page_index_policy(if deep {
+        PageIndexPolicy::Optional
+    } else {
+        PageIndexPolicy::Skip
+    });
+    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options)
+        .map_err(|e| e.to_string())?;
+    let footer_rows = builder.metadata().file_metadata().num_rows();
+    if u64::try_from(footer_rows).ok() != Some(rows) {
+        return Err(format!(
+            "the file holds {footer_rows} rows but the manifest recorded {rows}"
+        ));
+    }
+    if deep {
+        // The bloom filters a point lookup reads (spans' id columns) live outside the data pages.
+        let row_groups = builder.metadata().num_row_groups();
+        let columns = builder.parquet_schema().num_columns();
+        for rg in 0..row_groups {
+            for col in 0..columns {
+                builder
+                    .get_row_group_column_bloom_filter(rg, col)
+                    .map_err(|e| format!("bloom filter (row group {rg}, column {col}): {e}"))?;
+            }
+        }
+        let mut decoded = 0u64;
+        for batch in builder.build().map_err(|e| e.to_string())? {
+            decoded += batch.map_err(|e| e.to_string())?.num_rows() as u64;
+        }
+        if decoded != rows {
+            return Err(format!(
+                "decoded {decoded} rows but the manifest recorded {rows}"
+            ));
+        }
+    }
+    check_sidecar(&path.with_extension("tidx"), rows, deep)
+}
+
+/// The `.tidx` half of [`check_segment`]. A segment without one (a table that is not indexed, or a
+/// build without `search`) passes: queries then scan it rather than search it.
+#[cfg(feature = "search")]
+fn check_sidecar(tidx: &Path, rows: u64, deep: bool) -> std::result::Result<(), String> {
+    if !tidx.is_dir() {
+        return Ok(());
+    }
+    let docs =
+        imbh_index::verify_index(tidx, deep).map_err(|e| format!("{}: {e}", tidx.display()))?;
+    if docs != rows {
+        return Err(format!(
+            "{}: the index holds {docs} documents but the segment has {rows} rows",
+            tidx.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "search"))]
+fn check_sidecar(_tidx: &Path, _rows: u64, _deep: bool) -> std::result::Result<(), String> {
+    Ok(())
 }
 
 fn seal_threshold(budget: MemoryBudget) -> usize {
@@ -5426,6 +5507,128 @@ mod tests {
     /// Handoff finding 1, end to end: a damaged manifest used to open as an empty database, and the
     /// orphan sweep then deleted the segment files it no longer named. Both kinds of open must now
     /// fail, and nothing on disk may change.
+    /// The format tripwire. What an older build has to understand to open this one's database — the
+    /// manifest's records and framing, the WAL's framing, and every table's Arrow and Parquet schema —
+    /// is rendered and compared with `src/format.golden`, so none of it changes by accident.
+    ///
+    /// When this fails, decide before touching the golden file: can the previous release still read
+    /// everything this build writes (including the rendered change)? If yes, regenerate the golden
+    /// (`IMBH_BLESS_FORMAT=1 cargo test -p imbh-storage format_tripwire`). If no, bump
+    /// [`FORMAT_VERSION`] — which starts stamping it into every checkpoint, so older builds refuse the
+    /// database instead of misreading it — then regenerate. (`db.info` and pending records are left
+    /// out on purpose: readers skip `db.info` tags they do not know, and a pending record carries its
+    /// own version and is discarded when it does not match. A `.tidx` index is left out too: one a
+    /// build cannot open is scanned around, not trusted.)
+    ///
+    /// An Arrow or Parquet upgrade that only changes how a type is printed trips it too; that is a
+    /// "yes" — regenerate.
+    #[test]
+    fn format_tripwire() {
+        use parquet::arrow::ArrowSchemaConverter;
+
+        let promote = vec!["k8s.pod.name".to_owned()];
+        let mut actual = format!("format version: {FORMAT_VERSION}\n");
+        actual.push_str(&manifest::format_sample());
+        actual.push_str(&wal::format_sample());
+        let tables: [(&str, SchemaRef); 6] = [
+            ("logs", schema::logs_schema(&promote)),
+            ("spans", schema::spans_schema(&promote)),
+            (
+                "metrics_gauge, metrics_sum",
+                schema::metric_scalar_schema(&promote),
+            ),
+            ("metrics_histogram", schema::histogram_schema(&promote)),
+            (
+                "metrics_exp_histogram",
+                schema::exp_histogram_schema(&promote),
+            ),
+            ("metrics_summary", schema::summary_schema(&promote)),
+        ];
+        for (name, arrow) in tables {
+            actual.push_str(&format!("\n{name} (promoting {promote:?}):\n"));
+            for f in arrow.fields() {
+                actual.push_str(&format!(
+                    "  {}: {} {}\n",
+                    f.name(),
+                    f.data_type(),
+                    if f.is_nullable() { "null" } else { "not null" }
+                ));
+            }
+            let parquet = ArrowSchemaConverter::new().convert(&arrow).unwrap();
+            let mut printed = Vec::new();
+            parquet::schema::printer::print_schema(&mut printed, parquet.root_schema());
+            actual.push_str(&String::from_utf8(printed).unwrap());
+        }
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/format.golden");
+        if std::env::var_os("IMBH_BLESS_FORMAT").is_some() {
+            std::fs::write(&path, &actual).unwrap();
+            return;
+        }
+        // A Windows checkout may have turned the golden file's line endings into CRLF.
+        let golden = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        assert!(
+            golden == actual,
+            "the on-disk format changed — read this test's doc comment before regenerating \
+             {}.\n--- golden\n{golden}\n--- actual\n{actual}",
+            path.display()
+        );
+    }
+
+    /// The footer check finds a segment overwritten by another intact one (its row count disagrees
+    /// with the manifest) and a search index that no longer opens; only the deep check finds a damaged
+    /// data page behind an intact footer.
+    #[cfg(feature = "search")]
+    #[test]
+    fn verify_checks_row_counts_and_indexes_and_deep_verify_every_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), WalMode::Always);
+        let mut paths = Vec::new();
+        for (part, n) in [100i64, 200, 300].into_iter().enumerate() {
+            let rows = (0..n)
+                .map(|i| row(i + 1, "svc", &format!("part {part} message {i}")))
+                .collect();
+            s.ingest(SIGNAL_LOGS, b"r", rows, true).unwrap();
+            let seg = s.seal().unwrap().expect("segment");
+            paths.push(dir.path().join(seg.relative_path));
+        }
+        assert!(s.verify_segments().unwrap().is_empty());
+        assert!(s.verify_segments_deep().unwrap().is_empty());
+
+        // 0: replaced by another, intact, segment.
+        std::fs::copy(&paths[1], &paths[0]).unwrap();
+        // 1: its index's `meta.json` gone.
+        std::fs::remove_file(paths[1].with_extension("tidx").join("meta.json")).unwrap();
+        // 2: the first page header (right after the `PAR1` magic) overwritten; footer untouched.
+        let mut bytes = std::fs::read(&paths[2]).unwrap();
+        bytes[4..20].fill(0xFF);
+        std::fs::write(&paths[2], &bytes).unwrap();
+
+        let found = |bad: Vec<UnreadableSegment>| -> Vec<(PathBuf, String)> {
+            bad.into_iter().map(|b| (b.path, b.reason)).collect()
+        };
+        let cheap = found(s.verify_segments().unwrap());
+        assert_eq!(
+            cheap.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            [&paths[0], &paths[1]],
+            "{cheap:?}"
+        );
+        assert!(
+            cheap[0].1.contains("200 rows") && cheap[0].1.contains("100"),
+            "{cheap:?}"
+        );
+        assert!(cheap[1].1.contains("tidx"), "{cheap:?}");
+
+        let deep = found(s.verify_segments_deep().unwrap());
+        assert_eq!(
+            deep.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            [&paths[0], &paths[1], &paths[2]],
+            "{deep:?}"
+        );
+    }
+
     #[test]
     fn damaged_manifest_fails_open_and_deletes_nothing() {
         let dir = tempfile::tempdir().unwrap();

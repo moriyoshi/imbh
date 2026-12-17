@@ -9,21 +9,6 @@ git history); this file tracks only what is still open.
 
 ## Open Items
 
-- [ ] **Decide when to stamp the on-disk format version.** `FORMAT_VERSION = 1` is left unstamped
-      (no `V` record) so 0.9.x can still open new databases. Stamping it is a one-line change in
-      `manifest::checkpoint_edit` but makes downgrades impossible. Revisit at the first real layout
-      change (which must bump to 2 and stamp) or if hosts ask for a visible marker sooner.
-
-- [ ] **Disk budget vs. the unsealed tail.** `Retention::max_disk_bytes` is now documented as
-      counting sealed segments only and dropping the newest segment too when it alone is over the cap.
-      Open questions from the 2026-12-17 handoff: should the flush scheduler seal early when the WAL
-      approaches the budget, and should retention ever spare the segment it just sealed? Both trade
-      a hard cap for less surprise; not changed yet.
-
-- [ ] **`verify_segments` checks footers only.** A corrupt data page in an intact file still surfaces
-      only as a query error (which now names the file). A `deep` variant that decodes every page would
-      find those up front, at the cost of reading the whole database.
-
 - [ ] **The promoted-key equality fallback misses the attrs-index pushdown.** On segments sealed
       before a key was promoted, `attr_eq_sql`'s fallback arm (`"k" IS NULL AND json_get_str(...) = $v`)
       sits inside an `OR`, which the provider's attrs-index recognizer does not match — so those
