@@ -90,6 +90,14 @@ git history); this file tracks only what is still open.
       the catalog's fold or bound them to the eval window. `exemplars()` likewise takes only a metric
       name and is filtered by window client-side.
 
+- [ ] **v0.10.0 is prepared but not tagged or published.** The release PR bumps the shared version,
+      closes `[Unreleased]` into `[0.10.0] - 2026-12-18`, and stamps README/DOCKER_LOG_DRIVER and the
+      notices' first-party version strings. Once it merges, tag the merge commit `v0.10.0` and publish
+      the crates **without** letting `cargo release` re-run its replacements: the changelog is already
+      closed, and the `## [Unreleased]` rule would match once more and stamp a second, empty
+      `[0.10.0]` heading. Per README "Releasing", do not create the GitHub Release by hand; let
+      `release.yml` fill and publish its own draft. See the JOURNAL entry "Preparing v0.10.0".
+
 - [x] **v0.9.0 is cut and published — but its Release carries no archives.** *(Closed 2026-09-15.)*
       Tagged `v0.9.0` at `f483785` and published: all 12 crates are on crates.io at 0.9.0, and
       `ghcr.io/moriyoshi/imbh:0.9.0` / `0.9` / `latest` plus the log-driver plugin tags are on GHCR.

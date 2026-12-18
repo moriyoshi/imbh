@@ -13,6 +13,8 @@ release aborts if it is missing or duplicated.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-18
+
 ### Added
 
 - **`Db::compression()` and `imbh::read_compression` / `imbh_storage::read_compression`.** The first
@@ -34,7 +36,8 @@ release aborts if it is missing or duplicated.
   file's checksum — the whole database, so off the request path. **`Db::quarantine_segment(path)`**
   takes one out of service — out of the manifest, file moved to `<db>/quarantine/`
   (`QUARANTINE_DIR`) and kept — so the rest of the table can be queried again. All mirrored on
-  `BlockingDb`.
+  `BlockingDb`. The `.tidx` half is `imbh_index::verify_index(dir, deep)`, which returns the index's
+  document count.
 - **On-disk format version gate.** A manifest checkpoint may carry a `V` record; a build refuses a
   database whose format is newer than `FORMAT_VERSION` with `OpenKind::UnsupportedFormat`, and older
   releases refuse it because they reject unknown records. The current format (1) is deliberately
@@ -1357,6 +1360,7 @@ release aborts if it is missing or duplicated.
   All 12 crates published to crates.io (`imbh-test-support` is dev-only and stays unpublished).
 
 <!-- next-url -->
+[0.10.0]: https://github.com/moriyoshi/imbh/releases/tag/v0.10.0
 [0.9.0]: https://github.com/moriyoshi/imbh/releases/tag/v0.9.0
 [0.8.0]: https://github.com/moriyoshi/imbh/releases/tag/v0.8.0
 [0.7.0]: https://github.com/moriyoshi/imbh/releases/tag/v0.7.0
