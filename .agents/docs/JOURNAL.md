@@ -7814,3 +7814,66 @@ Closes the three TODO items the 2026-12-17 handoff work left open.
 
 Docs updated: ARCHITECTURE §7, `docs/EMBEDDING.md`, CHANGELOG `[Unreleased]`, `Retention::max_disk_bytes`
 rustdoc; TODO items removed. Nothing committed.
+
+## Preparing v0.10.0: an additive release, closed by hand (2026-12-18)
+
+Six PRs since v0.9.0, 45 files, +6,404/-532 in the merged code. Three of them carry the release:
+#65 (the tackle-todos sweep: projection pushdown, cast-free equality on promoted keys, the durable
+codec, TUI fetch and cancel, the Docker `.resource` fix), #67 (the embedder's fault report: strict
+manifest replay, fsync on blocking ingest, an honest buffer gauge, a prompt `close`, named and
+quarantinable bad segments) and #68 (deep verify, the disk cap sealing the WAL early, the format
+tripwire). The rest are #62 and #66 (dependabot CI bumps) and #63 (the dist-v0.9.0 docs), which go
+unrecorded under the file's standing policy of no CI, release-tooling or documentation-only entries.
+
+### The version
+
+**A minor bump, but not forced by the API.** The public diff against `v0.9.0` only adds: new
+methods (`verify_segments`, `verify_segments_deep`, `quarantine_segment`, `compression`), the free
+functions `read_compression`, `imbh_index::verify_index` and `imbh_query::exec_error`, the
+`UnreadableSegment` struct, and the consts `FORMAT_VERSION` and `QUARANTINE_DIR`. The new error
+variants (`OpenKind::CorruptManifest`, `OpenKind::UnsupportedFormat`,
+`StorageKind::UnreadableSegment`) land on enums that were already `#[non_exhaustive]`, so the
+section carries no `BREAKING` entries. What justifies 0.10.0 over 0.9.1 is behaviour a host will
+notice: `BlockingDb` ingest now fsyncs under `WalMode::Always`, a disk cap with a scheduler seals more
+often, `ScanStats::bytes_scanned` counts only projected columns, and a damaged manifest now fails
+`open()` instead of reading as empty.
+
+The changelog needed closing, not writing: every code PR wrote its own entry. The one omission was
+`imbh_index::verify_index`, a new public function in a published crate, now named in the verify
+entry.
+
+### What changed in the tree
+
+`Cargo.toml` (the workspace version and the 13 internal dependency requirements), `Cargo.lock`,
+the `[0.10.0] - 2026-12-18` heading and its link, README's install, image and plugin strings,
+DOCKER_LOG_DRIVER's two plugin tags, and the 15 first-party lines in THIRD-PARTY-NOTICES.txt.
+
+**The notices were edited, not regenerated.** `cargo-about` is not installed here. `Cargo.lock`
+has no third-party change since `v0.9.0` (an empty diff outside the `imbh-*` entries), so the
+regenerated file can differ only in those version strings, which is also what v0.9.0's regeneration
+produced. The regex had to allow several hyphen-separated parts: `imbh(-[a-z]+)?` missed
+`imbh-otel-exporter`, and the count check (15, matching v0.9.0) is what caught it. `release.yml`
+regenerates the file on the tag and warns in the run summary if it differs from the tracked copy, so
+a mistake here would surface there. The license gate was likewise not run (no `cargo-deny`). The
+dependency set it checks is identical to v0.9.0's, which passed.
+
+### Publishing without cargo-release's replacements
+
+Since #56, `cargo release <level>` both bumps the version and closes `## [Unreleased]`. Because
+this PR has already closed it, that rule would match the fresh empty heading once more and stamp a
+second, empty `[0.10.0]` section. The `exactly = 1` guard cannot catch it, since the heading is still
+there exactly once. So after merge, tag and publish through cargo-release's step commands (or
+`cargo publish` in order) rather than a full `cargo release minor`. The version tag must be signed
+(the `Version tags` ruleset), and the GitHub Release must be left for `release.yml` to create.
+
+### Gates
+
+fmt/build/clippy clean. `cargo test --workspace` exit 0: 801 passed, 0 failed, 5 ignored across
+81 result lines. `cargo package --workspace` (after clearing `target/package` and the `imbh-*`
+fingerprints) staged and verified all 22 members at 0.10.0, exit 0; it needed `--allow-dirty` only
+because the bump was not yet committed. `scripts/footprint-gate.sh` OK and unchanged from v0.9.0, as
+it should be with no dependency change: 275 crates (target 275, hard 300), `imbhd` 33.5 MiB
+(35,178,536 B; the plugin feature set 38.5 MiB), search-off lever 275/218/76, idle RSS 16.1 MB,
+steady RSS 98.4 MB (glibc VmRSS, aarch64).
+
+Not tagged, not published.
